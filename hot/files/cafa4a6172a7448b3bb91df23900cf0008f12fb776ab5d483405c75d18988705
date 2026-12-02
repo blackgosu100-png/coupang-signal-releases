@@ -1,0 +1,13 @@
+// 칸 미리보기: 부모 창이 보낸 칸(block)을 실제 그리기 함수로 그리고, 높이를 돌려준다
+(function () {
+  const root = document.getElementById("root");
+  addEventListener("message", (e) => {
+    const s = e.data && e.data.block; if (!s) return;
+    root.textContent = "";
+    let el = null; try { el = window.SeedhackRender.coreBuild.block(s, ""); } catch (err) { root.textContent = String(err); }
+    if (el) { const sec = document.createElement("section"); sec.className = "sec block"; sec.append(el); root.append(sec); }
+    else root.innerHTML = '<p style="padding:80px 40px;text-align:center;color:#999;font-size:26px">제목이나 설명을 적으면 여기에 보여요</p>';
+    requestAnimationFrame(() => parent.postMessage({ blockPreviewH: root.offsetHeight }, "*"));
+  });
+  parent.postMessage({ blockPreviewReady: true }, "*");
+})();
