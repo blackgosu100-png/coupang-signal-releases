@@ -1,0 +1,49 @@
+/* 🧰 재료함 · 단계 줄(detail-kit.js) — 상세페이지 탭 맨 위. 밝은 화면(.detail 의 --d-* 색) */
+.dt-kit { flex: none; background: var(--d-surface); border-bottom: 1px solid var(--d-line); font-size: 12.5px; }
+.dt-kit:empty { display: none; }
+.kt-bar { display: flex; align-items: center; gap: 4px; padding: 8px 14px; overflow-x: auto; }
+.kt-t { font-size: 13.5px; margin-right: 8px; white-space: nowrap; }
+.kt-ar { font-style: normal; color: #c4c4cc; font-size: 16px; flex: none; }
+.kt-step { display: flex; align-items: center; gap: 7px; flex: none; border: 1px solid var(--d-line2); background: #fafafa; border-radius: 10px; padding: 5px 10px 5px 7px; cursor: pointer; text-align: left; font-family: var(--sans); color: var(--d-text); }
+.kt-step:hover { border-color: #a1a1aa; }
+.kt-step em { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-style: normal; font-size: 13px; font-weight: 700; background: #ececee; color: #71717a; flex: none; }
+.kt-step span { display: grid; line-height: 1.25; }
+.kt-step b { font-size: 12.5px; white-space: nowrap; }
+.kt-step small { font-size: 11.5px; color: var(--d-text2); white-space: nowrap; }
+.kt-step.ok { background: #f0fdf4; border-color: #bbf7d0; }
+.kt-step.ok em { background: #16a34a; color: #fff; font-size: 12px; }
+.kt-step.ok small { color: #15803d; }
+.kt-step.on { border-color: #16a34a; box-shadow: 0 0 0 2px rgba(22, 163, 74, .18); }
+.kt-sum { margin-left: auto; padding-left: 12px; color: var(--d-text2); white-space: nowrap; font-size: 12px; }
+
+.kt-pan { position: relative; padding: 12px 16px 14px; border-top: 1px solid var(--d-line); background: #fcfcfd; max-height: 46vh; overflow: auto; font-size: 13px; line-height: 1.6; }
+.kt-pan h5 { margin: 0 0 8px; font-size: 14.5px; }
+.kt-pan h5 small { font-weight: 500; color: var(--d-text2); margin-left: 6px; font-size: 12.5px; }
+.kt-pan h6 { margin: 10px 0 4px; font-size: 12px; color: var(--d-text2); font-weight: 600; }
+.kt-pan p { margin: 0 0 8px; }
+.kt-x { position: absolute; right: 14px; top: 10px; border: 0; background: transparent; color: var(--d-text2); cursor: pointer; font: 600 12px var(--sans); }
+.kt-pan .sec { border: 1px solid var(--d-line2); background: #f7f7f8; color: var(--d-text); border-radius: 7px; padding: 3px 9px; font: 600 12px var(--sans); cursor: pointer; margin-left: 6px; }
+.kt-pan .pri { border: 0; background: #16a34a; color: #fff; border-radius: 8px; padding: 7px 14px; font: 700 13px var(--sans); cursor: pointer; }
+.kt-now { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 7px 10px; color: #14532d; }
+.kt-dim { color: var(--d-text2); }
+.kt-how { color: #52525b; font-size: 12.5px; margin-top: 8px !important; }
+.kt-err { color: #b91c1c; }
+.kt-themes { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.kt-themes span { border: 1px solid #fcd34d; background: #fffbeb; color: #78350f; border-radius: 99px; padding: 3px 10px; font-size: 12.5px; }
+.kt-themes b { color: #b45309; }
+.kt-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px solid #f1f1f3; }
+.kt-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.kt-row small { color: var(--d-text2); white-space: nowrap; }
+.kt-row em { font-style: normal; color: #15803d; font-weight: 600; white-space: nowrap; font-size: 12px; }
+.kt-row .sec[disabled] { opacity: .5; cursor: default; }
+.kt-chk { list-style: none; margin: 0 0 6px; padding: 0; }
+.kt-chk li { display: flex; gap: 8px; padding: 3px 0; color: #71717a; }
+.kt-chk li i { font-style: normal; width: 16px; text-align: center; flex: none; }
+.kt-chk li.ok { color: var(--d-text); } .kt-chk li.ok i { color: #16a34a; font-weight: 700; }
+.kt-trust { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.kt-trust button { display: grid; gap: 2px; text-align: left; border: 1px solid var(--d-line2); background: #fff; border-radius: 10px; padding: 9px 11px; cursor: pointer; font-family: var(--sans); color: var(--d-text); }
+.kt-trust button:hover { border-color: #16a34a; }
+.kt-trust b { font-size: 13px; }
+.kt-trust small { color: var(--d-text2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kt-trust em { font-style: normal; font-size: 11.5px; font-weight: 700; color: #b45309; }
+.kt-trust button.ok { background: #f0fdf4; border-color: #bbf7d0; } .kt-trust button.ok em { color: #15803d; }
