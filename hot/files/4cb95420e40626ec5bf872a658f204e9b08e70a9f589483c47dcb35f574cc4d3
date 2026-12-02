@@ -1,0 +1,97 @@
+// 🧰 재료함 · 단계 줄(2026-11-30 대표님 요청 1번) — 상세페이지 탭 맨 위에 ①리뷰 불만 → ②경쟁사 분석 → ③이미지 → ④기획 → ⑤제작 → ⑥신뢰 블록
+//  흩어진 기능(쿠팡 화면 📝 리뷰 분석·📑 상세페이지 분석, 1688 화면 📄, 결과 화면 ➕)에서 모인 것을 한 줄로 보여 주고, 누르면 그 단계에 든 것과 다음에 할 일을 펼친다
+//  자료는 main 의 detail:kit:get 한 번으로 읽는다. detail.js 는 상품을 열 때 DetailKit.job(jobId) 만 부른다
+(() => {
+  const api = window.signal, host = document.getElementById("dtKit");
+  if (!api || !host) return;
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const cut = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
+  const TRUST = { company: "🏢 회사소개", guarantee: "🛡 100% 환불보장", price: "💰 가격이 저렴한 이유", lowest: "🏷 최저가 안내" };
+  let jobId = null, k = null, open = "", busy = "";
+
+  // 단계별 한 줄 상태 — ok: 준비됨(초록)
+  function steps() {
+    const j = k.job, nT = k.trust.filter((t) => t.filled).length;
+    return [
+      { id: "voc", no: "①", ko: "리뷰 불만", ok: !!k.voc, st: k.voc ? `${k.voc.themes.length}가지 찾음` : k.reviewCount ? "묶기 전" : "아직 없음" },
+      { id: "lens", no: "②", ko: "경쟁사 분석", ok: !!k.lens, st: k.lens ? cut(k.lens.name, 10) || "분석함" : "아직 없음" },
+      { id: "img", no: "③", ko: "이미지", ok: !!j?.images, st: j?.images ? `${j.images}장` : "상품 고르기" },
+      { id: "plan", no: "④", ko: "기획", ok: !!j?.brief, st: j?.brief ? "기획서 있음" : "아직" },
+      { id: "make", no: "⑤", ko: "제작", ok: !!j?.renders, st: j?.renders ? `${j.renders}번 만듦` : "아직" },
+      { id: "trust", no: "⑥", ko: "신뢰 블록", ok: nT > 0, st: `${nT}/4 적어 둠` },
+    ];
+  }
+  const row = (ok, html) => `<li class="${ok ? "ok" : ""}"><i>${ok ? "✔" : "·"}</i><span>${html}</span></li>`;
+
+  function panel() {
+    const j = k.job;
+    if (open === "voc") return `<h5>① 리뷰 불만 <small>경쟁 상품의 안 좋은 리뷰에서 구매자가 걱정하는 점을 찾아요</small></h5>
+      ${k.voc ? `<p class="kt-now">지금 반영 중 — 「${esc(cut(k.voc.name, 30))}」 1~3점 ${k.voc.lowCount}개 <button type="button" class="sec" data-vocoff>반영 끄기</button></p>
+        <div class="kt-themes">${k.voc.themes.map((t) => `<span>${esc(t.title)} <b>${t.count}건</b></span>`).join("")}</div>` : ""}
+      <div id="ktVocList" class="kt-list"><p class="kt-dim">받아 둔 리뷰 불러오는 중…</p></div>
+      <p class="kt-how">새 상품 리뷰 받기: 쿠팡 탭에서 경쟁 상품을 열고 오른쪽 <b>📝 리뷰 분석</b>을 누르세요. 받은 뒤 여기서 묶을 수 있어요.</p>`;
+    if (open === "lens") return `<h5>② 경쟁사 분석 <small>잘 파는 상세페이지의 설득 순서·가져올 점을 뜯어봐요</small></h5>
+      ${k.lens ? `<p class="kt-now">지금 반영 중 — 「${esc(cut(k.lens.name, 30))}」${k.lens.formula ? ` · 설득 공식: <b>${esc(k.lens.formula)}</b>` : ""} <button type="button" class="sec" data-lensoff>반영 끄기</button></p>` : `<p class="kt-dim">아직 분석한 상세페이지가 없어요.</p>`}
+      <p><button type="button" class="pri" data-lensopen>📑 상세페이지 분석 열기</button></p>
+      <p class="kt-how">쿠팡 상품은 쿠팡 탭에서 상품을 열고 오른쪽 <b>📑</b> 버튼, 그 밖의 사이트는 위 버튼에 주소를 붙여 넣으세요.</p>`;
+    if (open === "img") return `<h5>③ 이미지 <small>1688·타오바오 상세페이지에서 쓸 만한 사진을 가져와요</small></h5>
+      ${j?.images ? `<p class="kt-now">「${esc(cut(j.title, 30))}」 사진 <b>${j.images}장</b>을 가져왔어요. 뺄 사진은 아래 ①② 사진 목록에서 눌러 제외하세요.</p>`
+        : `<p class="kt-dim">아직 고른 상품이 없어요.</p>`}
+      <p class="kt-how">왼쪽 목록에서 상품을 고르거나, 🇨🇳 1688 상품 화면 오른쪽 위의 <b>📄 상세페이지 만들기</b>를 누르세요.</p>`;
+    if (open === "plan") return `<h5>④ 기획 <small>①②③에서 모은 재료로 AI 가 기획서를 써요</small></h5>
+      <ul class="kt-chk">${row(!!k.voc, k.voc ? `리뷰 불만 ${k.voc.themes.length}가지 — 근거가 있는 것만 "고민 → 해결"로 앞쪽에` : "리뷰 불만 — 없음(① 에서 묶으면 들어가요)")}
+        ${row(!!k.lens, k.lens ? `경쟁사 분석 「${esc(cut(k.lens.name, 20))}」 — 설득 순서·가져올 점·피할 점` : "경쟁사 분석 — 없음(② 에서 분석하면 들어가요)")}
+        ${row(!!j?.images, j?.images ? `상품 사진 ${j.images}장과 사진 속 글` : "상품 사진 — 상품을 먼저 골라 주세요")}</ul>
+      <p class="kt-how">${j?.brief ? "기획서는 아래 ④ 상품정보에서 직접 고칠 수 있어요. 재료를 새로 넣었으면 <b>✦ AI 정보추출</b>을 눌러 다시 쓰세요." : "상품을 고르면 기획서가 자동으로 써져요."}<br>「원본 한글화」 방식은 원본 글을 그대로 옮기는 것이라 ①②가 자동으로 들어가지 않아요. 그때는 ⑤ 에서 ➕ 칸으로 넣으세요.</p>`;
+    if (open === "make") return `<h5>⑤ 제작 <small>기획서대로 그리고, 필요한 칸은 사이에 끼워 넣어요</small></h5>
+      <ul class="kt-chk">${row(!!j?.renders, j?.renders ? `「${esc(cut(j.title, 24))}」 ${j.renders}번 만들었어요` : "아직 만든 결과가 없어요 — 아래 ✦ 상세페이지 생성하기")}
+        ${row(!!j?.inserts, j?.inserts ? `내가 끼워 넣은 칸 ${j.inserts}개` : "끼워 넣은 칸 없음")}</ul>
+      <p class="kt-how">결과 화면 왼쪽 목록의 칸과 칸 사이 <b>＋</b> 를 누르면 칸이 들어가고, 전체 길이는 자동으로 맞춰져요.</p>`;
+    if (open === "trust") return `<h5>⑥ 신뢰 블록 <small>한 번 적어 두면 모든 상품에서 ➕ 로 꺼내 써요</small></h5>
+      <div class="kt-trust">${k.trust.map((t) => `<button type="button" data-trust="${t.kind}" class="${t.filled ? "ok" : ""}"><b>${TRUST[t.kind]}</b><small>${t.filled ? esc(cut(t.title, 26)) : "아직 안 적음"}</small><em>${t.filled ? "✔ 고치기" : "적어 두기"}</em></button>`).join("")}</div>
+      <p class="kt-how">사실인 내용만 적어 주세요. 여기 적은 글은 대표님이 직접 쓴 것이라 "100%", "최저가"도 그대로 들어가요.</p>`;
+    return "";
+  }
+
+  function draw() {
+    if (!k) return;
+    const S = steps(), n = S.filter((s) => s.ok).length;
+    host.innerHTML = `<div class="kt-bar"><b class="kt-t" title="단계마다 모은 것이 여기에 쌓이고, 만들 때 한꺼번에 쓰여요">🧰 재료함</b>
+        ${S.map((s, i) => `${i ? `<i class="kt-ar">›</i>` : ""}<button type="button" class="kt-step${s.ok ? " ok" : ""}${open === s.id ? " on" : ""}" data-step="${s.id}"><em>${s.ok ? "✔" : s.no}</em><span><b>${s.ko}</b><small>${esc(s.st)}</small></span></button>`).join("")}
+        <span class="kt-sum">${k.job ? `「${esc(cut(k.job.title, 14))}」 · ` : ""}${n}/6 준비</span></div>
+      ${open ? `<div class="kt-pan"><button type="button" class="kt-x" data-ktx>접기 ▴</button>${panel()}</div>` : ""}`;
+    if (open === "voc") vocList();
+  }
+  async function vocList() {
+    const list = await api.invoke("detail:voc:list").catch(() => []); const el = document.getElementById("ktVocList"); if (!el) return;
+    el.innerHTML = list.length ? `<h6>받아 둔 리뷰 ${list.length}개 상품</h6>${list.slice(0, 12).map((x) => `<div class="kt-row${x.pinned ? " on" : ""}"><span title="${esc(x.name)}">${esc(cut(x.name || x.pid, 34))}</span><small>리뷰 ${x.got ?? "?"}개${x.themes ? ` · 불만 ${x.themes}가지` : ""}</small>
+      ${x.pinned ? `<em>✔ 반영 중</em>` : busy === x.pid ? `<em>묶는 중… (30초~1분)</em>` : `<button type="button" class="sec" data-voc="${esc(x.pid)}" data-has="${x.themes ? 1 : 0}"${busy ? " disabled" : ""}>${x.themes ? "이걸로 반영" : "🧩 불만 묶기"}</button>`}</div>`).join("")}` : `<p class="kt-dim">받아 둔 리뷰가 아직 없어요.</p>`;
+  }
+  let timer = 0;
+  async function load() { clearTimeout(timer); const r = await api.invoke("detail:kit:get", { jobId }).catch(() => null); if (r) { k = r; draw(); } }
+  const soon = () => { clearTimeout(timer); timer = setTimeout(load, 250); };
+
+  host.addEventListener("click", async (e) => {
+    const t = e.target;
+    const s = t.closest("[data-step]"); if (s) { open = open === s.dataset.step ? "" : s.dataset.step; return draw(); }
+    if (t.closest("[data-ktx]")) { open = ""; return draw(); }
+    if (t.closest("[data-vocoff]")) { await api.invoke("detail:voc:pin", { on: false }); return load(); }
+    if (t.closest("[data-lensoff]")) { await api.invoke("detail:lens:pin", { on: false }); return load(); }
+    if (t.closest("[data-lensopen]")) { document.getElementById("dtLensOpen")?.click(); return; }
+    const v = t.closest("[data-voc]");
+    if (v) {
+      const pid = v.dataset.voc;
+      if (v.dataset.has === "1") { await api.invoke("detail:voc:pin", { pid }); return load(); }
+      busy = pid; vocList();
+      const r = await api.invoke("detail:voc:run", { pid }).catch((x) => ({ error: String(x?.message || x) }));
+      busy = "";
+      if (r?.error) { await load(); const el = document.getElementById("ktVocList"); if (el) el.insertAdjacentHTML("afterbegin", `<p class="kt-err">✕ ${esc(r.error)}</p>`); return; }
+      return load();
+    }
+    const tr = t.closest("[data-trust]"); if (tr) return window.DetailInsert?.editTrust(tr.dataset.trust, load);
+  });
+  api.on("detail:changed", (p) => { if (!p?.locQa) soon(); }); // 검수 진행 알림(0.4초마다)은 건너뛴다
+  addEventListener("focus", soon);
+  window.DetailKit = { job(id) { if (id && id !== jobId) { jobId = id; soon(); } else if (id) soon(); }, reload: load };
+  load();
+})();
