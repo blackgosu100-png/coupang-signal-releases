@@ -1,0 +1,58 @@
+// 🧪 작업대 창 전용 — 올린 작업대가 쓰는 window.claude.use(...) 를 이 컴퓨터 저장으로 바꿔 준다(화면 파일은 그대로).
+//   db     → wb:doc:get / wb:doc:set (문서 하나 = JSON 파일 하나)
+//   assets → wb:asset:put (사진 파일 저장, 주소는 "/_blob/<id>")
+//   sample → wb:sample (씨드핵의 글 AI: Claude 구독 · GPT 구독 · 구글 · 서버 중계 중 연결된 것)
+//   나머지(downloads·user …) → null (화면이 알아서 그 기능을 숨긴다)
+// window.seedhackWb.erase(blob, ai) → 지운 그림(Blob) + 요약
+const { contextBridge, ipcRenderer } = require("electron");
+
+const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
+const db = {
+  doc: (p) => ({
+    get: async () => { const d = await ipcRenderer.invoke("wb:doc:get", { path: p }); return { exists: d != null, data: () => clone(d) }; },
+    set: async (data) => { const r = await ipcRenderer.invoke("wb:doc:set", { path: p, data: clone(data) }); if (r?.error) throw new Error(r.error); },
+  }),
+};
+const assets = {
+  upload: async (blob) => {
+    const r = await ipcRenderer.invoke("wb:asset:put", { type: blob.type, data: new Uint8Array(await blob.arrayBuffer()) });
+    if (r?.error) throw new Error(r.error);
+    return { id: r.id, url: "/_blob/" + r.id, sizeBytes: r.sizeBytes, contentType: r.contentType };
+  },
+};
+
+// sample → 씨드핵의 글 AI(wb:sample). 올린 작업대의 sample.json(글, {images, schema}) 과 같은 모양. 그림은 한 번에 6장까지.
+//   답 모양(schema)이 꼭 있어야 한다. 실패는 { code, message } 로 던진다(화면이 code 로 안내 문구를 고른다).
+const sample = {
+  local: true,
+  limits: async () => ({ images: { maxCount: 6 } }),
+  json: async (input, opts) => {
+    const o = opts || {}, images = [];
+    for (const b of Array.isArray(o.images) ? o.images : []) images.push({ type: b.type, data: new Uint8Array(await b.arrayBuffer()) });
+    const r = await ipcRenderer.invoke("wb:sample", { prompt: String(input || ""), images, schema: clone(o.schema) });
+    if (!r || r.error) { const e = new Error((r && r.error) || "AI가 답하지 않았어요"); throw { code: (r && r.code) || "seedhack", message: e.message }; }
+    return r.result;
+  },
+};
+
+contextBridge.exposeInMainWorld("claude", {
+  use: async (name) => (name === "db" ? db : name === "assets" ? assets : name === "sample" ? sample : null),
+});
+contextBridge.exposeInMainWorld("seedhackWb", {
+  erase: async (blob, ai) => {
+    const r = await ipcRenderer.invoke("wb:erase", { type: blob.type, data: new Uint8Array(await blob.arrayBuffer()), ai: !!ai });
+    if (r?.data) return { ...r, data: new Uint8Array(r.data) };
+    return r;
+  },
+  studioInfo: () => ipcRenderer.invoke("wb:studio:info"),
+  studio: async (blob) => {
+    const r = await ipcRenderer.invoke("wb:studio", { type: blob.type, data: new Uint8Array(await blob.arrayBuffer()) });
+    if (r?.data) return { ...r, data: new Uint8Array(r.data) };
+    return r;
+  },
+  localize: async (blob) => {
+    const r = await ipcRenderer.invoke("wb:localize", { type: blob.type, data: new Uint8Array(await blob.arrayBuffer()) });
+    if (r?.data) return { ...r, data: new Uint8Array(r.data) };
+    return r;
+  },
+});
