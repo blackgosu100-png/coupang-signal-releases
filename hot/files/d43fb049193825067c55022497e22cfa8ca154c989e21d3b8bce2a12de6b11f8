@@ -1,0 +1,153 @@
+// ➕ 끼워 넣기 화면 — 결과 화면 왼쪽 섹션 목록의 칸과 칸 사이 ＋ 를 누르면 넣을 칸을 고르고 내용을 적는다(2026-11-29)
+//  넣으면 아래 칸이 밀려 내려가고 전체 길이는 자동으로 다시 맞춰진다(main/detail/inserts.js). 내가 넣은 칸(➕ 표시)을 누르면 고치기·빼기
+//  🏪 회사소개·환불보장·가격이 저렴한 이유·최저가 안내는 "내 가게 신뢰 블록"으로 한 번 적어 두면 다음 상품부터 그대로 나온다
+//  detail.js 는 목록을 그린 뒤 DetailInsert.paint({ jobId, renderId, list, view, reload, toast }) 만 부른다
+(() => {
+  const api = window.signal;
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const ICON = { company: "🏢", guarantee: "🛡", price: "💰", lowest: "🏷", fix: "🔧", text: "✏️", photo: "🖼", pricebar: "📊", photos: "📸" };
+  const HINT = { company: "어떤 판매자인지 — 믿고 사도 되는 이유", guarantee: "마음에 안 들면 환불 — 망설임을 없애는 약속", price: "싼 게 비지떡이 아니라는 설명", lowest: "더 싼 곳을 찾을 필요가 없다는 안내",
+    fix: "경쟁 상품의 안 좋은 리뷰 → 우리는 이렇게 고쳤어요", text: "제목과 글만 있는 칸", photo: "사진 한 장(제목은 선택)", pricebar: "다른 곳 가격과 우리 가격을 막대로 비교", photos: "구매 고객 사진을 격자로 — 앞 2장은 크게" };
+  let ctx = null, kinds = null, looks = {}, trust = null, voc = null; // voc: 반영 중인 리뷰 불만 정리(main/detail/voc.js)
+  const idOf = (x) => (ctx.view === "render" ? x.secId : x.id) || "";
+
+  const dlg = document.createElement("div"); dlg.className = "di-modal"; dlg.hidden = true; document.body.appendChild(dlg);
+  const close = () => { dlg.hidden = true; dlg.innerHTML = ""; dlg.oninput = null; onPrev = null; };
+  let onPrev = null; // 미리보기 창(block-preview.html)이 보내는 소식
+  addEventListener("message", (e) => { if (onPrev && e.data && (e.data.blockPreviewReady || e.data.blockPreviewH)) onPrev(e.data); });
+  dlg.addEventListener("mousedown", (e) => { if (e.target === dlg) close(); });
+  addEventListener("keydown", (e) => { if (e.key === "Escape" && !dlg.hidden) close(); });
+
+  async function ensure() { if (!kinds) { const r = await api.invoke("detail:trust:get").catch(() => null); kinds = r?.kinds || {}; looks = r?.looks || {}; trust = r?.blocks || {}; } voc = await api.invoke("detail:voc:pinned").catch(() => null); }
+
+  // ① 무엇을 넣을지 고르기
+  async function pick(after, pos, where) {
+    await ensure();
+    dlg.innerHTML = `<div class="di-card"><div class="di-h"><b>➕ 여기에 칸 넣기</b><small>${esc(where)}</small><button type="button" class="di-x" data-x>✕</button></div>
+      <p class="di-lead">넣으면 아래 칸이 밀려 내려가고 <b>전체 길이는 자동으로 맞춰져요</b></p>
+      <div class="di-grp">🏪 내 가게 신뢰 블록 <small>한 번 적어 두면 다음 상품에서도 그대로 나와요</small></div>
+      <div class="di-kinds">${["company", "guarantee", "price", "lowest"].map((k) => kindBtn(k)).join("")}</div>
+      <div class="di-grp">이 상품에만 넣는 칸</div>
+      <div class="di-kinds">${["fix", "pricebar", "photos", "text", "photo"].map((k) => kindBtn(k)).join("")}</div></div>`;
+    dlg.hidden = false;
+    dlg.onclick = (e) => { if (e.target.closest("[data-x]")) return close(); const b = e.target.closest("[data-kind]"); if (b) form({ after, pos, kind: b.dataset.kind }); };
+  }
+  const kindBtn = (k) => `<button type="button" data-kind="${k}"><i>${ICON[k]}</i><b>${esc(kinds[k]?.ko || k)}</b><small>${esc(HINT[k])}</small>${trust[k] ? `<em class="${trust[k].filled ? "ok" : ""}">${trust[k].filled ? "✔ 적어 둠" : "처음 한 번 적기"}</em>` : ""}</button>`;
+
+  // ② 내용 적기(새로 넣기 · 넣은 칸 고치기)
+  //  only: 내 가게 기본 문구만 적어 두기(재료함 ⑥ — 칸은 넣지 않는다). 다 적으면 only() 를 부른다
+  function form({ after, pos, kind, edit, only }) {
+    const isTrust = !!trust[kind], b = edit?.block || (isTrust ? trust[kind] : { title: "", body: "", items: [], image: "" });
+    let image = b.image || "", look = looks[b.look] ? b.look : "big";
+    const isBar = kind === "pricebar", isGrid = kind === "photos";
+    let images = [...(b.images || [])]; // 후기 사진 격자: 고른 사진들(새로 고른 것은 전체 경로, 이미 넣은 것은 작업 폴더 안 경로)
+    const val = (id) => dlg.querySelector("#" + id)?.value.trim() || "";
+    const extra = () => isBar ? `<div class="di-pair"><label>비교 대상 이름<input id="diL0" maxlength="30" placeholder="예: 쿠팡 인기 수저정리함" value="${esc(b.bars?.[0]?.label || "")}"></label><label>가격<input id="diP0" maxlength="30" placeholder="예: 15,000~22,000원" value="${esc(b.bars?.[0]?.price || "")}"></label></div>
+        <div class="di-pair"><label>우리 상품 이름<input id="diL1" maxlength="30" placeholder="예: 웨이즈홈 A~D타입" value="${esc(b.bars?.[1]?.label || "")}"></label><label>가격<input id="diP1" maxlength="30" placeholder="예: 7,800~11,500원" value="${esc(b.bars?.[1]?.price || "")}"></label></div>
+        <label>기준 <small>언제·어디 가격인지 — 꼭 적어 주세요(비교 광고는 근거가 있어야 해요)</small><input id="diNote" maxlength="90" placeholder="예: 2026.11 쿠팡 노출가 기준" value="${esc(b.note || "")}"></label>`
+      : isGrid ? `<div class="di-pair"><label>머리 알약 — 작은 말 <small>선택</small><input id="diTag" maxlength="6" placeholder="예: 누적" value="${esc(b.badge?.tag || "")}"></label><label>큰 말 <small>사실만</small><input id="diBadge" maxlength="16" placeholder="예: 10차 완판" value="${esc(b.badge?.text || "")}"></label></div>
+        <div class="di-img"><button type="button" class="sec" data-imgs>📸 후기 사진 ${images.length ? "더 넣기" : "고르기"} <small>여러 장 · 최대 14장</small></button><span class="dim">${images.length ? `${images.length}장 — 앞 2장이 크게 나와요` : "내 상품을 산 고객이 올린 사진만 써 주세요"}</span>${images.length ? `<button type="button" class="di-link" data-noimgs>모두 빼기</button>` : ""}</div>
+        ${images.length ? `<div class="di-thumbs">${images.map((f, i) => `<span title="눌러서 빼기" data-rmimg="${i}">${i + 1}. ${esc(f.split(/[\\/]/).pop().slice(0, 14))} ✕</span>`).join("")}</div>
+        <label>사진에 붙일 이름 <small>사진 순서대로 쉼표로 · 가운데는 *로 가려 주세요 · 선택</small><input id="diNames" placeholder="예: 조*진, 김*이, 이*희" value="${esc((b.names || []).filter(Boolean).join(", "))}"></label>` : ""}
+        <label class="di-chk"><input type="checkbox" id="diStars" ${b.stars === false ? "" : "checked"}> 별 다섯 개 보이기</label>
+        <label>마무리 한 줄 <small>사진 아래 · 선택 · *강조*</small><input id="diFoot" maxlength="120" placeholder="예: 서랍 크기가 달라도 *늘려서 딱* 맞췄어요" value="${esc(b.foot || "")}"></label>
+        <label>주석<input id="diNote" maxlength="90" value="${esc(b.note ?? "실제 구매 고객 포토 후기")}"></label>` : "";
+    // ✏️ 직접 꾸미기 값 — 다른 모양에서 넘어오면 그 모양의 색에서 시작한다
+    const SEED = { big: { bg: "#ffffff", card: "#ffffff", ink: "#111111", point: "#ff7a1a" }, card: { bg: "#f6f3ee", card: "#ffffff", ink: "#1f1b16", point: "#b4541a" }, bold: { bg: "#14110f", card: "#14110f", ink: "#ffffff", point: "#f2c14e" }, clean: { bg: "#ffffff", card: "#ffffff", ink: "#111111", point: "#111111", align: "left", round: false }, point: { bg: "#eaf2ff", card: "#ffffff", ink: "#12307a", point: "#1d4ed8" } };
+    let style = { bg: "#f6f3ee", card: "#ffffff", ink: "#1f1b16", point: look === "big" ? "#ff7a1a" : "#b4541a", align: "center", size: "m", round: true, ...(b.style || {}) };
+    const seg = (key, opts) => `<span class="di-seg">${opts.map(([v, ko]) => `<button type="button" data-st="${key}" data-v="${v}" class="${String(style[key]) === String(v) ? "on" : ""}">${ko}</button>`).join("")}</span>`;
+    const styleBox = () => look === "big" ? `<div class="di-style"><div class="di-cols"><label><input type="color" data-color="point" value="${esc(style.point)}">포인트 색</label><small>제목에서 강조할 말은 *별표* 사이에 · 목록은 「제목 — 설명」으로 쓰면 번호 카드가 돼요</small></div></div>`
+      : look !== "custom" ? "" : `<div class="di-style">
+        <div class="di-cols">${[["bg", "바탕"], ["card", "카드"], ["ink", "글자"], ["point", "포인트"]].map(([key, ko]) => `<label><input type="color" data-color="${key}" value="${esc(style[key])}">${ko}</label>`).join("")}</div>
+        <div class="di-segs"><small>정렬</small>${seg("align", [["center", "가운데"], ["left", "왼쪽"]])}<small>글자</small>${seg("size", [["s", "작게"], ["m", "보통"], ["l", "크게"]])}<small>모서리</small>${seg("round", [["true", "둥글게"], ["false", "각지게"]])}</div></div>`;
+    const preview = () => { const f = dlg.querySelector("#diPrev"); if (!f) return; const v = read(); f.contentWindow?.postMessage({ block: { ...v, image: "", images: (v.images || []).map((f) => (/^(\/|[a-z]:[\\/])/i.test(f) ? f : "x")), eyebrow: kinds[kind]?.eyebrow || "", seal: kinds[kind]?.seal || "" } }, "*"); };
+    onPrev = (d) => { if (d.blockPreviewReady) preview(); if (d.blockPreviewH) { const f = dlg.querySelector("#diPrev"); if (f) f.style.height = d.blockPreviewH + "px"; const box = dlg.querySelector(".di-prevbox"); if (box) box.style.height = Math.round(d.blockPreviewH * 0.46) + 2 + "px"; } };
+    const paint = () => {
+      dlg.innerHTML = `<div class="di-card di-two"><div class="di-col"><div class="di-h"><b>${ICON[kind]} ${esc(kinds[kind]?.ko || kind)}</b><small>${only ? "한 번 적어 두면 모든 상품에서 꺼내 써요" : edit ? "넣은 칸 고치기" : "내용을 확인하고 넣어요"}</small><button type="button" class="di-x" data-x>✕</button></div>
+        ${isTrust && !edit && !trust[kind].filled ? `<p class="di-warn">아래는 예시예요. <b>○○</b> 부분을 내 가게 사실로 바꿔 주세요 · 사실이 아닌 약속은 쿠팡 심사·표시광고법에 걸릴 수 있어요</p>` : ""}
+        ${kind === "fix" ? `<label>고객 불만 (경쟁 상품 리뷰에서)<input id="diBefore" maxlength="200" placeholder="예: 뚜껑이 헐거워서 국물이 새요" value="${esc(b.before || "")}"></label>
+        ${voc?.themes?.length ? `<div class="di-voc"><small>😡 리뷰에서 찾은 불만 — 누르면 위 칸에 들어가요 <i>「${esc(String(voc.name || "").slice(0, 18))}」 1~3점 ${voc.lowCount}개</i></small><div>${voc.themes.map((t, i) => `<button type="button" data-voc="${i}" title="${esc(t.angle || "")}">${esc(t.title)} <b>${t.count}건</b></button>`).join("")}</div></div>`
+          : `<p class="di-vocno">쿠팡 상품 화면의 📝 리뷰 분석 → 🧩 불만을 주제별로 묶기를 해 두면, 여기서 골라 쓸 수 있어요</p>`}` : ""}
+        ${isGrid ? `<label>작은 글 <small>제목 위 한 줄</small><input id="diBody" maxlength="60" placeholder="예: 이미 많은 분들이 만족하셨어요" value="${esc(b.body || "")}"></label>` : ""}
+        <label>${kind === "fix" ? "우리 해결 (제목)" : "제목"}<textarea id="diTitle" rows="2" maxlength="120" placeholder="${kind === "photo" ? "비워 두면 사진만 들어가요" : "크게 보이는 한두 줄"}">${esc(b.title || "")}</textarea></label>
+        ${extra()}
+        ${kind === "photo" || isGrid ? "" : `<label>설명<textarea id="diBody" rows="4" maxlength="800" placeholder="두세 문장">${esc(b.body || "")}</textarea></label>
+        ${isBar ? "" : `<label>체크 목록 <small>한 줄에 하나 · 최대 8줄 · 비워 둬도 돼요</small><textarea id="diItems" rows="4">${esc((b.items || []).join("\n"))}</textarea></label>`}`}
+        <div class="di-looks"><small>🎨 모양</small>${Object.entries(looks).map(([k, ko]) => `<button type="button" data-look="${k}" class="lk-${k}${look === k ? " on" : ""}"><i><u></u><u></u></i>${esc(ko)}</button>`).join("")}</div>
+        <div id="diStyle">${styleBox()}</div>
+        <div class="di-img"${isBar || isGrid ? " hidden" : ""}><button type="button" class="sec" data-img>${image ? "🖼 사진 바꾸기" : "🖼 사진 넣기"}</button>${image ? `<span title="${esc(image)}">${esc(image.split(/[\\/]/).pop())}</span><button type="button" class="di-link" data-noimg>사진 빼기</button>` : `<span class="dim">${kind === "photo" ? "사진을 골라 주세요" : "선택 — 사업자등록증·창고·검수 사진 등"}</span>`}</div>
+        ${isTrust && !only ? `<label class="di-chk"><input type="checkbox" id="diKeep" checked> 내 가게 기본 문구로 저장 <small>다음 상품에서도 이 내용이 먼저 나와요</small></label>` : ""}
+        <p class="di-err" id="diErr" hidden></p>
+        <div class="di-acts">${only ? "" : edit ? `<button type="button" class="di-del" data-del>이 칸 빼기</button>` : `<button type="button" class="sec" data-back>‹ 다른 칸 고르기</button>`}<span></span><button type="button" class="sec" data-x>취소</button><button type="button" class="pri" data-ok>${only ? "적어 두기" : edit ? "고쳐서 다시 그리기" : "여기에 넣기"}</button></div></div>
+        <div class="di-prev"><small>미리보기 <i>실제로 들어갈 모습 · 사진은 넣은 뒤에 보여요</i></small><div class="di-prevbox"><iframe id="diPrev" src="detail-templates/common/block-preview.html" tabindex="-1"></iframe></div></div></div>`;
+    };
+    const read = () => ({ kind, title: dlg.querySelector("#diTitle")?.value.trim() || "", body: dlg.querySelector("#diBody")?.value.trim() || "", items: (dlg.querySelector("#diItems")?.value || "").split("\n").map((t) => t.trim()).filter(Boolean), image, look, ...(look === "custom" ? { style: { ...style } } : look === "big" && style.point !== "#ff7a1a" ? { style: { point: style.point } } : {}), before: dlg.querySelector("#diBefore")?.value.trim() || "",
+      ...(isBar ? { bars: [{ label: val("diL0"), price: val("diP0") }, { label: val("diL1"), price: val("diP1") }].filter((x) => x.label || x.price), note: val("diNote") } : {}),
+      ...(isGrid ? { images: [...images], names: val("diNames").split(/[,，]/).map((t) => t.trim()), stars: !!dlg.querySelector("#diStars")?.checked, foot: val("diFoot"), note: val("diNote"), badge: { tag: val("diTag"), text: val("diBadge") } } : {}) });
+    const keepTyped = () => { const v = read(); Object.assign(b, v); };
+    dlg.oninput = (e) => { const c = e.target.closest?.("[data-color]"); if (c) { style[c.dataset.color] = c.value; b.style = style; } preview(); };
+    const err = (m) => { const el = dlg.querySelector("#diErr"); el.textContent = m; el.hidden = false; };
+    paint(); dlg.hidden = false;
+    dlg.onclick = async (e) => {
+      const t = e.target;
+      if (t.closest("[data-x]")) return close();
+      if (t.closest("[data-back]")) return pick(after, pos, "");
+      const vb = t.closest("[data-voc]"); if (vb) { const th = voc?.themes?.[+vb.dataset.voc]; if (th) { dlg.querySelector("#diBefore").value = th.title; dlg.querySelectorAll("[data-voc]").forEach((x) => x.classList.toggle("on", x === vb)); dlg.querySelector("#diTitle").focus(); } return; }
+      if (t.closest("[data-img]")) { keepTyped(); const r = await api.invoke("detail:insert:pickImage", { kind: isTrust ? kind : "" }).catch(() => null); if (r?.file) { image = r.file; paint(); } return; }
+      const lk = t.closest("[data-look]"); if (lk) { const from = look; look = lk.dataset.look; if (look === "custom" && SEED[from] && !b.style) style = { ...style, align: "center", round: true, ...SEED[from] }; if (look === "big" && !b.style) style.point = "#ff7a1a"; dlg.querySelectorAll("[data-look]").forEach((x) => x.classList.toggle("on", x === lk)); dlg.querySelector("#diStyle").innerHTML = styleBox(); return preview(); }
+      const sb = t.closest("[data-st]"); if (sb) { style[sb.dataset.st] = sb.dataset.st === "round" ? sb.dataset.v === "true" : sb.dataset.v; b.style = style; dlg.querySelector("#diStyle").innerHTML = styleBox(); return preview(); }
+      if (t.closest("[data-imgs]")) { keepTyped(); const r = await api.invoke("detail:insert:pickImage", { multi: true }).catch(() => null); if (r?.files?.length) { images = [...images, ...r.files].slice(0, 14); paint(); } return; }
+      if (t.closest("[data-noimgs]")) { keepTyped(); images = []; b.names = []; paint(); return; }
+      const rm = t.closest("[data-rmimg]"); if (rm) { keepTyped(); const n = +rm.dataset.rmimg; images.splice(n, 1); b.names = (b.names || []).filter((_x, i) => i !== n); paint(); return; }
+      if (t.closest("[data-noimg]")) { keepTyped(); image = ""; paint(); return; }
+      const del = t.closest("[data-del]");
+      if (del) { if (!del.classList.contains("arm")) { del.classList.add("arm"); del.textContent = "정말 뺄까요?"; return; } del.disabled = true; del.textContent = "빼는 중…"; const r = await api.invoke("detail:insert:remove", { jobId: ctx.jobId, renderId: ctx.renderId, id: edit.id }).catch((x) => ({ error: String(x?.message || x) })); if (r?.error) return err(r.error); close(); ctx.toast?.("칸을 뺐어요 · 전체 길이를 다시 맞췄어요"); if (r.inPlace) ctx.reload?.(); return; }
+      const ok = t.closest("[data-ok]");
+      if (ok) {
+        const block = read();
+        if (isBar && (block.bars.length < 2 || !block.bars.every((x) => x.label && x.price))) return err("비교 대상과 우리 상품의 이름·가격을 모두 적어 주세요");
+        if (isBar && !block.note) return err("기준(언제·어디 가격인지)을 적어 주세요");
+        if (isGrid && !block.images.length) return err("후기 사진을 한 장 이상 골라 주세요");
+        if (!block.title && !block.body && !block.items.length && !block.image && !block.images?.length && !block.bars?.length) return err("제목·설명·사진 중 하나는 적어 주세요");
+        if (/○/.test(`${block.title}${block.body}${block.items.join("")}${block.before}`)) return err("○○ 로 남은 곳이 있어요 — 내 가게 사실로 바꾼 뒤 넣어 주세요");
+        if (only) { ok.disabled = true; const s = await api.invoke("detail:trust:set", { blocks: { [kind]: block } }).catch(() => null); if (!s?.blocks) { ok.disabled = false; return err("저장하지 못했어요 — 다시 눌러 주세요"); } trust = s.blocks; close(); return only(); }
+        ok.disabled = true; ok.textContent = "그리는 중…";
+        if (isTrust && dlg.querySelector("#diKeep")?.checked) { const s = await api.invoke("detail:trust:set", { blocks: { [kind]: block } }).catch(() => null); if (s?.blocks) trust = s.blocks; }
+        const r = await api.invoke("detail:insert:save", { jobId: ctx.jobId, renderId: ctx.renderId, item: { id: edit?.id, after, pos, block } }).catch((x) => ({ error: String(x?.message || x) }));
+        if (r?.error) { ok.disabled = false; ok.textContent = edit ? "고쳐서 다시 그리기" : "여기에 넣기"; return err(r.error); }
+        close(); ctx.toast?.(edit ? "✔ 고쳤어요" : "✔ 칸을 넣었어요 · 전체 길이를 자동으로 맞췄어요"); if (r.inPlace) ctx.reload?.();
+      }
+    };
+  }
+  async function editExisting(id) {
+    await ensure();
+    const r = await api.invoke("detail:insert:list", { jobId: ctx.jobId }).catch(() => null), it = (r?.items || []).find((x) => x.id === id);
+    if (!it) return ctx.toast?.("이 칸의 원본을 찾지 못했어요");
+    form({ after: it.after, pos: it.pos, kind: it.block.kind, edit: it });
+  }
+
+  // 섹션 목록에 ＋ 를 붙인다: 맨 위 하나 + 칸마다 아래쪽 경계에 하나
+  function paint(c) {
+    ctx = c;
+    const ol = document.getElementById("drSecList"); if (!ol) return;
+    document.getElementById("diTop")?.remove();
+    if (!c.list?.length) return;
+    const top = document.createElement("button"); top.type = "button"; top.id = "diTop"; top.className = "di-plus top"; top.dataset.tip = "맨 위에 칸 넣기"; top.innerHTML = "<i>＋</i> 칸 넣기"; top.dataset.insAfter = "-1"; ol.before(top);
+    [...ol.children].forEach((li) => {
+      const i = +li.dataset.i, x = c.list[i]; if (!x) return;
+      if (x.type === "block") { li.classList.add("di-mine"); const b = li.querySelector("b"); if (b) b.textContent = `${i + 1}. ➕ 넣은 칸`; const tag = li.querySelector(".src-tag"); if (tag) tag.textContent = "눌러서 고치기"; }
+      const p = document.createElement("button"); p.type = "button"; p.className = "di-plus"; p.dataset.insAfter = String(i); p.dataset.tip = "이 칸 아래에 넣기"; p.innerHTML = "<i>＋</i>"; li.append(p);
+    });
+  }
+  // 목록의 다른 누름 처리보다 먼저 받는다(＋ · 내가 넣은 칸)
+  document.addEventListener("click", (e) => {
+    if (!ctx) return;
+    const p = e.target.closest?.(".di-plus");
+    if (p) { e.stopPropagation(); e.preventDefault(); const i = +p.dataset.insAfter, x = i >= 0 ? ctx.list[i] : null; pick(i < 0 ? "__top" : idOf(x), i + 1, i < 0 ? "맨 위" : `${i + 1}번 칸 아래`); return; }
+    const li = e.target.closest?.("#drSecList li.di-mine");
+    if (li) { e.stopPropagation(); const x = ctx.list[+li.dataset.i]; editExisting(idOf(x)); }
+  }, true);
+
+  async function editTrust(kind, done) { await ensure(); if (!trust[kind]) return; form({ kind, only: done || (() => {}) }); }
+  window.DetailInsert = { paint, editTrust };
+})();
