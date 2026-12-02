@@ -1,0 +1,114 @@
+// 😡 안 좋은 리뷰 정리(2026-11-30 대표님 요청 4번) — 📝 리뷰 분석으로 받아 둔 경쟁 상품 리뷰에서 1~3점만 골라 AI 가 "불만 주제"로 묶는다
+//  예: 「뚜껑이 헐거워 국물이 샌다 · 23건」 → ① 내 상세페이지 기획·카피 입력에 메모(vocGuide)로 붙고 ② ➕ 끼워 넣기의 🔧 고객 불만 → 우리 해결 칸에서 골라 쓴다
+//  · 건수는 AI 가 말한 숫자가 아니라 AI 가 짚은 리뷰 번호를 세어 만든다(없는 번호·중복은 버림). 보여 주는 리뷰 글도 원문 그대로다
+//  · 저장: userData/reviews/voc-<상품번호>.json · 가장 최근에 묶은 것이 자동 반영(store "vocPin") — 끄기는 detail:voc:pin { on:false }
+//  · 새로 쿠팡에 묻지 않는다(이미 받아 둔 리뷰 파일만 읽음)
+import fs from "node:fs";
+import path from "node:path";
+import { runStructured } from "./cli.js";
+import { normalizeReviews } from "../../shared/review-core.js";
+
+const S = (v, n = 200) => (v == null ? "" : String(v)).replace(/\s+/g, " ").trim().slice(0, n);
+const MAX_IN = 220, MIN_LOW = 3;
+const str = { type: "string" };
+const o = (properties) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties });
+
+// 1~3점 · 글이 있는 리뷰만(체험단 표시 리뷰는 뺀다) — 최신순, 번호는 1부터
+export function pickLow(reviews, max = MAX_IN) {
+  return normalizeReviews(reviews).filter((r) => r.rating <= 3 && !r.exp && r.text.length >= 8).slice(0, max).map((r, i) => ({ no: i + 1, rating: r.rating, date: r.date, text: r.text.slice(0, 220), opt: r.opt }));
+}
+
+export const VOC_SYSTEM = `당신은 쿠팡 판매자를 돕는 리뷰 분석가입니다. 한 상품의 별점 1~3점 리뷰 목록을 받아, 구매자가 실제로 겪은 불만을 주제별로 묶습니다.
+쓸 것:
+- themes: 불만 주제 2~8개. 같은 원인의 불만은 한 주제로 합칩니다.
+  · title: 그 불만을 구매자 말투로 짧게 한 줄(8~24자). 예: "뚜껑이 헐거워 국물이 샌다". 상품·판매자 이름은 넣지 않습니다.
+  · nos: 그 주제에 해당하는 리뷰 번호 전부. 한 리뷰가 두 가지를 말하면 두 주제에 다 넣어도 됩니다. 해당하지 않는 번호는 넣지 않습니다.
+  · kind: product(제품 자체 — 품질·성능·크기·내구성·냄새 등) / listing(상세페이지 설명과 달랐음·정보 부족) / delivery(배송·포장·파손) / service(교환·환불·응대) / price(가격 대비 아쉬움)
+  · angle: 이 불만이 없는 상품을 파는 판매자라면 상세페이지에서 무엇을 보여 주면 되는지 1문장(예: "잠금 고리를 닫고 뒤집어 흔드는 사진"). 사실을 지어내라는 뜻이 아니라 보여 줄 장면의 방향입니다.
+- summary: 이 상품 구매자가 가장 아쉬워한 점을 1~2문장으로.
+규칙: 목록에 없는 불만을 지어내지 않습니다. 한두 명만 말한 사소한 것은 묶지 않아도 됩니다. "그냥 별로예요"처럼 이유가 없는 리뷰는 어느 주제에도 넣지 않습니다. 쉬운 한국어. 응답은 JSON 만.`;
+const KINDS = ["product", "listing", "delivery", "service", "price"];
+export const KIND_KO = { product: "제품", listing: "설명과 다름", delivery: "배송·포장", service: "교환·응대", price: "가격" };
+export const VOC_SCHEMA = o({
+  themes: { type: "array", minItems: 1, maxItems: 8, items: o({ title: str, nos: { type: "array", items: { type: "integer" } }, kind: { type: "string", enum: KINDS }, angle: str }) },
+  summary: str,
+});
+
+// AI 결과 다듬기(순수): 번호를 실제 리뷰로 바꿔 건수·보기 글을 만든다 → 많은 순
+export function shapeThemes(raw, low) {
+  const by = new Map(low.map((r) => [r.no, r]));
+  const out = [];
+  for (const t of raw?.themes || []) {
+    const title = S(t.title, 40); if (!title) continue;
+    const rs = [...new Set((t.nos || []).map(Number))].map((n) => by.get(n)).filter(Boolean);
+    if (!rs.length) continue;
+    const quotes = [...rs].sort((a, b) => Math.abs(a.text.length - 70) - Math.abs(b.text.length - 70)).slice(0, 3).map((r) => ({ rating: r.rating, date: r.date, text: S(r.text, 160) })); // 너무 짧지도 길지도 않은 글부터
+    out.push({ title, count: rs.length, kind: KINDS.includes(t.kind) ? t.kind : "product", angle: S(t.angle, 120), quotes });
+  }
+  return out.sort((a, b) => b.count - a.count).slice(0, 8);
+}
+
+export async function analyzeVoc({ reviews, name = "", log = () => {} }) {
+  const low = pickLow(reviews), all = normalizeReviews(reviews).length;
+  if (low.length < MIN_LOW) return { error: low.length ? `글이 있는 1~3점 리뷰가 ${low.length}개뿐이라 묶을 게 없어요` : "글이 있는 1~3점 리뷰가 없어요 — 불만이 거의 없는 상품이에요" };
+  const t0 = Date.now();
+  const text = [`상품: ${S(name, 80) || "(이름 없음)"}`, `받은 리뷰 ${all}개 중 글이 있는 1~3점 ${low.length}개`, "", "[리뷰 목록 — 번호. ★별점 글]", ...low.map((r) => `${r.no}. ★${r.rating} ${r.text}`)].join("\n");
+  const r = await runStructured({ purpose: "other", system: VOC_SYSTEM, schema: VOC_SCHEMA, text, timeoutMs: 240000, log });
+  if (!r?.ok) return { error: r?.error || "AI 응답이 없습니다" };
+  const themes = shapeThemes(r.result, low);
+  if (!themes.length) return { error: "불만을 주제로 묶지 못했어요 — 다시 눌러 주세요" };
+  const usd = Math.round((Number(r.costUsd) || 0) * 1000) / 1000;
+  log("go", `■ 😡 안 좋은 리뷰 정리 · ${S(name, 24)} — 1~3점 ${low.length}개 → 주제 ${themes.length}개 · ${((Date.now() - t0) / 1000).toFixed(0)}초${usd ? ` · $${usd.toFixed(3)}` : ""}`);
+  return { ok: true, version: 1, at: Date.now(), name: S(name, 80), got: all, lowCount: low.length, themes, summary: S(r.result?.summary, 240), usd, ms: Date.now() - t0 };
+}
+
+// 기획서·카피 입력에 붙이는 메모 — 불만 "주제"만 넘긴다(리뷰 문장·상품 이름을 베끼지 않게). 근거 없는 "해결"은 못 쓰게 못박는다
+export function vocGuide(r = {}) {
+  const th = (r.themes || []).filter((t) => t.kind === "product" || t.kind === "listing").slice(0, 6);
+  if (!th.length) return "";
+  return [`[구매자 불만 메모 — 같은 종류 경쟁 상품의 별점 1~3점 리뷰 ${r.lowCount || ""}개를 주제별로 묶은 결과]`,
+    "- 이 종류 상품을 사는 사람이 실제로 걱정하는 점입니다. 우리 상품 입력에서 \"그 문제가 없다\"는 근거(구조·소재·치수·사진)가 확인되는 항목만 골라, 고민 공감 → 해결 순서로 앞쪽에서 다룹니다.",
+    "- 근거가 없는 항목은 해결했다고 쓰지 않습니다(빼거나 건드리지 않음). 경쟁 상품·판매자를 지목하거나 리뷰 문장을 인용하지 않습니다.",
+    "- 불만 주제(많은 순):", ...th.map((t) => `  · ${t.title} (${t.count}건)${t.angle ? ` — 보여 주면 좋은 것: ${t.angle}` : ""}`)].join("\n");
+}
+
+export function registerVoc({ ipcMain, store, userDir, readJson, send = () => {}, log = () => {} }) {
+  const dir = () => path.join(userDir(), "reviews");
+  const pidOf = (v) => (String(v || "").match(/^\d{1,20}$/) || [""])[0];
+  const vocF = (pid) => path.join(dir(), `voc-${pid}.json`);
+  const vocOf = (pid) => { const r = pid && fs.existsSync(vocF(pid)) ? readJson(vocF(pid)) : null; return r?.ok ? r : null; };
+  const pinned = (pid) => String(store.get("vocPin")?.pid || "") === String(pid);
+  const pinNow = () => { const pin = store.get("vocPin"); const r = vocOf(pidOf(pin?.pid)); return r ? { pid: String(pin.pid), name: r.name, lowCount: r.lowCount, themes: r.themes, at: pin.at || 0 } : null; };
+  let busy = "", busyAt = 0;
+  // 받아 둔 리뷰 목록(최근 순) — 묶어 둔 것은 주제 수와 함께
+  ipcMain.handle("detail:voc:list", () => {
+    const idx = readJson(path.join(dir(), "index.json")) || {};
+    return Object.values(idx).sort((a, b) => (a.ts < b.ts ? 1 : -1)).slice(0, 60).map((x) => { const v = vocOf(pidOf(x.pid)); return { pid: String(x.pid), name: x.name || "", ts: x.ts, got: x.got ?? null, themes: v ? v.themes.length : 0, lowCount: v?.lowCount ?? null, pinned: pinned(x.pid) }; });
+  });
+  ipcMain.handle("detail:voc:get", (_e, p = {}) => { const pid = pidOf(p.pid), r = vocOf(pid); return r ? { ...r, pid, pinned: pinned(pid) } : null; });
+  ipcMain.handle("detail:voc:pinned", () => pinNow());
+  ipcMain.handle("detail:voc:pin", (_e, p = {}) => {
+    if (p.on === false) { store.set("vocPin", null); send("detail:changed", { voc: true }); return { ok: true, pinned: null }; }
+    const pid = pidOf(p.pid); if (!vocOf(pid)) return { error: "반영할 불만 정리가 없어요 — 먼저 😡 불만 묶기를 해 주세요" };
+    store.set("vocPin", { pid, at: Date.now() }); send("detail:changed", { voc: true }); return { ok: true, pinned: pinNow() };
+  });
+  ipcMain.handle("detail:voc:run", async (_e, p = {}) => {
+    const pid = pidOf(p.pid); if (!pid) return { error: "상품 번호를 찾지 못했어요" };
+    if (!p.force) { const old = vocOf(pid); if (old) return { ...old, pid, cached: true, pinned: pinned(pid) }; }
+    if (busy && Date.now() - busyAt < 5 * 60000) return { error: "지금 다른 상품의 불만을 묶는 중이에요 — 1분쯤 뒤 다시 눌러 주세요", busy: true };
+    const doc = readJson(path.join(dir(), `${pid}.json`));
+    if (!Array.isArray(doc?.reviews) || !doc.reviews.length) return { error: "받아 둔 리뷰가 없어요 — 쿠팡 상품 화면에서 📝 리뷰 분석을 먼저 해 주세요" };
+    busy = pid; busyAt = Date.now();
+    try {
+      const r = await analyzeVoc({ reviews: doc.reviews, name: doc.name || p.name || "", log });
+      if (!r?.ok) { log("warn", `△ 😡 안 좋은 리뷰 정리 실패 (${r?.error || "결과 없음"})`); return { error: r?.error || "결과가 없습니다" }; }
+      const out = { ...r, pid, reviewTs: doc.ts || "" };
+      fs.writeFileSync(vocF(pid), JSON.stringify(out, null, 1));
+      store.set("vocPin", { pid, at: Date.now() }); send("detail:changed", { voc: true }); // 방금 묶은 것이 다음 내 상세페이지에 자동 반영
+      return { ...out, pinned: true };
+    } catch (err) { log("warn", `△ 😡 안 좋은 리뷰 정리 실패 (${err?.message || err})`); return { error: String(err?.message || err).slice(0, 160) }; }
+    finally { busy = ""; }
+  });
+  // 기획서·카피에 붙일 메모(없으면 null)
+  return { pinNow, guideNow: () => { const pin = pinNow(); if (!pin) return null; const text = vocGuide(pin); return text ? { ...pin, text } : null; } };
+}
