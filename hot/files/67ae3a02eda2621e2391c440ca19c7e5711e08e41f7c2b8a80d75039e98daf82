@@ -1,0 +1,526 @@
+// 🧪 시험판 — 상세페이지 작업대(배치·수정 화면)를 씨드핵 창으로 연다.
+// 화면 파일(src/renderer/workbench/index.html)은 claude.ai 에 올린 작업대와 같은 파일이다(고치지 않고 그대로 복사).
+// 그 파일이 쓰는 저장소(window.claude.use)는 preload/workbench.cjs 가 이 컴퓨터 저장으로 바꿔 준다.
+//   - 화면·사진은 127.0.0.1 전용 작은 서버로 준다(사진 주소 "/_blob/<id>" 가 올린 작업대와 같아야 해서).
+//   - 저장: <userData>/workbench/docs/*.json · 사진: <userData>/workbench/img/*
+//   - "AI로 지우기": 사진 1장 → OCR → localizeImage(원본 한글화의 지우기 엔진) → 지운 그림을 돌려준다.
+import electron from "electron";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const { BrowserWindow, shell, nativeImage } = electron;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PAGE = path.join(HERE, "..", "..", "renderer", "workbench", "index.html");
+const BRIDGE = path.join(HERE, "..", "..", "renderer", "workbench", "bridge.js");
+const PRELOAD = path.join(HERE, "..", "..", "preload", "workbench.cjs");
+const TYPES = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
+const MIME = { jpg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif" };
+const safeDoc = (p) => String(p || "").replace(/[^\w/-]/g, "").replace(/\//g, "__").slice(0, 120);
+const safeId = (s) => String(s || "").replace(/[^\w.-]/g, "").slice(0, 80);
+
+// ---- 텍스트 시안용 지우기 보강 ----
+// 단색 바탕 위 글자는 "글자 상자를 넉넉히 잡아 둘레 색으로 통째 덮는다"(대표님 방식 — 획만 따라 지우면 가장자리 자국이 남는다).
+// bm: { data(BGRA), w, h }.  둘레 한 바퀴(2px)의 가장 많은 색이 86% 이상이면 단색으로 본다.
+export function ringBg(bm, x0, y0, x1, y1) {
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(bm.w, Math.ceil(x1)); y1 = Math.min(bm.h, Math.ceil(y1));
+  if (x1 - x0 < 6 || y1 - y0 < 6) return null;
+  const px = [], d = bm.data, t = 2;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { if (y >= y0 + t && y < y1 - t && x >= x0 + t && x < x1 - t) { x = x1 - t - 1; continue; } const o = (y * bm.w + x) * 4; px.push([d[o], d[o + 1], d[o + 2]]); }
+  const bins = new Map(); let best = null;
+  for (const c of px) { const k = ((c[0] >> 4) << 8) | ((c[1] >> 4) << 4) | (c[2] >> 4); const b = bins.get(k) || [0, 0, 0, 0]; b[0] += c[0]; b[1] += c[1]; b[2] += c[2]; b[3]++; bins.set(k, b); if (!best || b[3] > best[3]) best = b; }
+  if (!best) return null;
+  const m = [best[0] / best[3], best[1] / best[3], best[2] / best[3]]; let n = 0; const a = [0, 0, 0];
+  for (const c of px) if (Math.abs(c[0] - m[0]) + Math.abs(c[1] - m[1]) + Math.abs(c[2] - m[2]) < 36) { n++; a[0] += c[0]; a[1] += c[1]; a[2] += c[2]; }
+  return n / px.length >= 0.86 ? [Math.round(a[0] / n), Math.round(a[1] / n), Math.round(a[2] / n)] : null;
+}
+// 글자 상자 양 끝에 붙어 읽힌 "얇고 긴 선"(안내선)은 상자에서 뺀다 → 글자만 덮고 선은 남긴다. 반환: [x0, x1]
+export function trimThinEnds(bm, x0, y0, x1, y1, c) {
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(bm.w, Math.ceil(x1)); y1 = Math.min(bm.h, Math.ceil(y1));
+  const hh = y1 - y0, thin = Math.max(2, Math.round(hh * 0.07)), minRun = Math.round(hh * 0.5);
+  const ink = (x) => { let n = 0; for (let y = y0; y < y1; y++) { const o = (y * bm.w + x) * 4; if (Math.abs(bm.data[o] - c[0]) + Math.abs(bm.data[o + 1] - c[1]) + Math.abs(bm.data[o + 2] - c[2]) >= 60) n++; } return n; };
+  let r = x1, hasLine = false; while (r - 1 > x0) { const n = ink(r - 1); if (n > thin) break; if (n > 0) hasLine = true; r--; }
+  if (!(hasLine && x1 - r >= minRun)) r = x1;
+  let l = x0; hasLine = false; while (l < r - 1) { const n = ink(l); if (n > thin) break; if (n > 0) hasLine = true; l++; }
+  if (!(hasLine && l - x0 >= minRun)) l = x0;
+  return [l, r];
+}
+// 글자 상자가 바탕색이 다른 두 칸에 걸쳐 있으면(표의 항목 칸 | 값 칸) 경계 x 를 돌려준다. 없으면 0
+export function splitAt(bm, x0, y0, x1, y1) {
+  x0 = Math.max(0, Math.floor(x0)); x1 = Math.min(bm.w, Math.ceil(x1)); const row = (y) => Math.max(0, Math.min(bm.h - 1, Math.round(y)));
+  const find = (y) => { const d = bm.data, at = (x) => { const o = (row(y) * bm.w + x) * 4; return [d[o], d[o + 1], d[o + 2]]; }; let a = [0, 0, 0], n = 0; for (let x = x0; x < Math.min(x1, x0 + 5); x++) { const c = at(x); a[0] += c[0]; a[1] += c[1]; a[2] += c[2]; n++; } if (!n) return 0; a = a.map((v) => v / n); let run = 0; for (let x = x0 + 5; x < x1; x++) { const c = at(x); if (Math.abs(c[0] - a[0]) + Math.abs(c[1] - a[1]) + Math.abs(c[2] - a[2]) > 20) run++; else run = 0; if (run >= 6) return x - 5; } return 0; };
+  const t = find(y0), b = find(y1 - 1);
+  return t && b && Math.abs(t - b) <= 3 && t - x0 >= 10 && x1 - t >= 10 ? t : 0;
+}
+// 상자 안 글자(잉크)의 범위·색·획 굵기. c = 바탕색(BGR). → { x0, x1, n, color:[b,g,r], stroke(px) } | null
+export function inkBox(bm, x0, y0, x1, y1, c) {
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(bm.w, Math.ceil(x1)); y1 = Math.min(bm.h, Math.ceil(y1));
+  let n = 0, runs = 0, minX = x1, maxX = x0; const far = []; const d = bm.data;
+  for (let y = y0; y < y1; y++) { let inRun = false; for (let x = x0; x < x1; x++) { const o = (y * bm.w + x) * 4, df = Math.abs(d[o] - c[0]) + Math.abs(d[o + 1] - c[1]) + Math.abs(d[o + 2] - c[2]); if (df >= 70) { n++; if (!inRun) { runs++; inRun = true; } if (x < minX) minX = x; if (x > maxX) maxX = x; far.push([df, d[o], d[o + 1], d[o + 2]]); } else inRun = false; } }
+  if (n < 12) return null;
+  far.sort((p, q) => q[0] - p[0]); const top = far.slice(0, Math.max(8, Math.floor(far.length * 0.35))), col = [0, 0, 0]; for (const f of top) { col[0] += f[1]; col[1] += f[2]; col[2] += f[3]; } // 가장자리 흐린 픽셀을 빼고 진한 쪽만 평균
+  return { x0: minX, x1: maxX + 1, n, color: col.map((v) => Math.round(v / top.length)), stroke: n / Math.max(1, runs) };
+}
+export function fillRect(bm, x0, y0, x1, y1, c) {
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(bm.w, Math.ceil(x1)); y1 = Math.min(bm.h, Math.ceil(y1));
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const o = (y * bm.w + x) * 4; bm.data[o] = c[0]; bm.data[o + 1] = c[1]; bm.data[o + 2] = c[2]; bm.data[o + 3] = 255; }
+}
+// 상자 옆으로 같은 바탕색이 얼마나 이어지는지(px) — 한글이 더 길 때 아이콘·사진을 덮지 않고 넓힐 수 있는 폭
+export function roomSide(bm, x0, y0, x1, y1, c, dir) {
+  y0 = Math.max(0, Math.floor(y0)); y1 = Math.min(bm.h, Math.ceil(y1)); const hh = y1 - y0; if (hh < 2) return 0;
+  let n = 0;
+  for (let x = dir < 0 ? Math.floor(x0) - 1 : Math.ceil(x1); x >= 0 && x < bm.w; x += dir) {
+    let ok = 0; for (let y = y0; y < y1; y++) { const o = (y * bm.w + x) * 4; if (Math.abs(bm.data[o] - c[0]) + Math.abs(bm.data[o + 1] - c[1]) + Math.abs(bm.data[o + 2] - c[2]) < 40) ok++; }
+    if (ok / hh < 0.93) break; n++;
+  }
+  return n;
+}
+
+// 같은 계열 글자 맞추기: 크기가 비슷하고 줄 수가 같고 한쪽 끝(왼쪽·오른쪽·가운데)이 나란한 글은 한 묶음으로 보고
+//   글자 크기·굵기·색을 하나로, 정렬은 나란한 쪽으로 고정한다(예: 위아래 안내 글 "깨끗한 옷"·"입었던 옷").
+//   layers: [{ x, y, w, h, fs, bold, c, al, text, at }] (0~1 비율). 제자리에서 고치고 묶음 수를 돌려준다.
+export function unifySiblings(layers = []) {
+  const L = layers.filter((l) => l.at !== "bake"), n = (l) => String(l.text || "").split("\n").length, near = (a, b, t) => Math.abs(a - b) <= t;
+  const like = (a, b, t) => n(a) === n(b) && Math.abs(a.fs - b.fs) <= Math.max(a.fs, b.fs) * t;
+  // 기준: 위아래로 줄지은 글은 크기가 거의 같아야(12%) 한 계열 — 제목과 그 아래 설명(크기 차 20%+)이 섞이지 않게.
+  //       같은 줄에 나란히 놓인 글은 넉넉하게(30%) — 글자 읽기가 한 칸만 작게 잡는 일이 있어서(아이콘 격자).
+  const sameRow = (a, b) => near(a.y + a.h / 2, b.y + b.h / 2, Math.min(a.h, b.h) * 0.35);
+  const seen = new Set(), G = [];
+  // ① 가로로 나란한 3개 이상(예: 띠 안의 세 칸 제목) → 각자 제 칸 가운데로
+  for (const a of L) {
+    if (seen.has(a)) continue; const g = L.filter((b) => !seen.has(b) && like(a, b, 0.3) && sameRow(a, b));
+    if (g.length < 3) continue; g.forEach((l) => { seen.add(l); l.lock = "center"; l.al = "center"; }); G.push(g);
+  }
+  // ② 세로로 줄지은 것(왼쪽 끝·오른쪽 끝·가운데 중 하나가 나란함) → 나란한 쪽으로 정렬 고정
+  const inkNear = (a, b) => a.ink && b.ink && Math.abs(a.ink[0] - b.ink[0]) + Math.abs(a.ink[1] - b.ink[1]) + Math.abs(a.ink[2] - b.ink[2]) < 60;
+  const farApart = (a, b) => Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h) > Math.max(a.h, b.h) * 2; // 제목 바로 아래 설명은 가깝다 — 따로 떨어진 항목끼리만 넉넉하게 본다
+  const sib = (a, b) => (like(a, b, 0.12) || (like(a, b, 0.3) && inkNear(a, b) && farApart(a, b))) && Math.abs(a.y - b.y) > Math.min(a.h, b.h) * 0.5 && (near(a.x, b.x, 0.02) || near(a.x + a.w, b.x + b.w, 0.02) || near(a.x + a.w / 2, b.x + b.w / 2, 0.015));
+  for (const a of L) {
+    if (seen.has(a)) continue; const g = [a]; seen.add(a);
+    for (let i = 0; i < g.length; i++) for (const b of L) if (!seen.has(b) && sib(g[i], b)) { g.push(b); seen.add(b); }
+    if (g.length < 2) { seen.delete(a); G.push(g); continue; } // 혼자인 글도 ③에서 옆 칸과 묶일 수 있다
+    const spread = (f) => Math.max(...g.map(f)) - Math.min(...g.map(f)), sl = spread((l) => l.x), sr = spread((l) => l.x + l.w);
+    const lock = sl <= 0.02 ? "left" : sr <= 0.02 ? "right" : "center";
+    const x0 = Math.max(...g.map((l) => l.x)), x1 = Math.min(...g.map((l) => l.x + l.w)); // 안쪽 선에 맞춘다(바깥쪽에 맞추면 옆의 아이콘·선을 덮을 수 있다)
+    for (const l of g) { l.lock = lock; l.al = lock; if (lock === "left") { const r = l.x + l.w; l.x = x0; l.w = Math.max(l.h, r - x0); } else if (lock === "right") { l.w = Math.max(l.h, x1 - l.x); } }
+    G.push(g);
+  }
+  // ③ 옆 칸끼리도 한 계열(아이콘 격자의 왼쪽 줄·오른쪽 줄): 같은 줄에 놓인 글이 있으면 모양을 함께 맞춘다(정렬은 각 줄대로)
+  const fam = G.map((_, i) => i), root = (i) => (fam[i] === i ? i : (fam[i] = root(fam[i])));
+  for (let i = 0; i < G.length; i++) for (let j = i + 1; j < G.length; j++) if (G[i].some((a) => G[j].some((b) => like(a, b, 0.3) && sameRow(a, b)))) fam[root(j)] = root(i);
+  const fams = new Map(); G.forEach((g, i) => { const r = root(i); fams.set(r, (fams.get(r) || []).concat(g)); });
+  let k = 0;
+  for (const g of fams.values()) {
+    k++;
+    const fs = g.map((l) => l.fs).sort((p, q) => p - q)[Math.floor((g.length - 1) / 2)], bold = g.filter((l) => l.bold).length * 2 > g.length;
+    const cs = {}; g.forEach((l) => { cs[l.c] = (cs[l.c] || 0) + 1; }); const c = Object.keys(cs).sort((p, q) => cs[q] - cs[p])[0];
+    if (g.length < 2) { k--; continue; }
+    g.forEach((l) => { l.fs = fs; l.bold = bold; l.c = c; l.g = k; }); // g = 계열 번호: 화면에서 칸에 맞춰 줄일 때도 계열이 같은 크기로 줄어든다
+  }
+  return k;
+}
+
+// 한 줄에 들어갈 수 있는 글자 수(한글 1자 = 1): 글자 칸 + 넓힐 수 있는 빈 바탕
+export function lineBudget(l) {
+  const extra = l.rl == null ? l.w * 0.3 : l.lock === "right" ? l.rl : l.lock === "center" || l.al === "center" ? 2 * Math.min(l.rl, l.rr) : l.lock === "left" ? l.rr : Math.max(l.rl, l.rr);
+  return Math.max(2, Math.floor((l.w + extra) / (l.fs * 0.98)));
+}
+const WB_COPY_SYSTEM = `당신은 한국 온라인 쇼핑몰(쿠팡·스마트스토어) 상세페이지 카피라이터입니다.
+중국 상세페이지 그림 속 문구를 한국 쇼핑몰에서 실제로 쓰는 말로 옮깁니다. 직역하지 않습니다.
+- 뜻은 원문(zh)을 따르되, 한국 소비자가 바로 알아듣는 자연스러운 말로 씁니다. 예: 万向滑轮 → "360도 회전 바퀴", 便于移动 → "이동이 편해요"가 아니라 칸이 좁으면 "이동 편리".
+- 번역투·한자어 직역("유니버설 풀리", "더러운 옷 바구니", "용이함")을 쓰지 않습니다.
+- 원문에 없는 기능·수치·인증·효과를 지어내지 않습니다. 숫자와 단위는 그대로 둡니다.
+- lines 는 줄 수입니다. 반드시 그 줄 수로 쓰고 줄은 \n 으로 나눕니다.
+- max 는 한 줄에 들어갈 수 있는 글자 수(공백 포함)입니다. 어떤 줄도 max 를 넘기지 않습니다. 넘칠 것 같으면 더 짧은 말로 바꿉니다.
+- fam 이 같은 항목은 한 계열입니다(나란히 놓인 라벨). 말투·어미·길이를 서로 맞춥니다(명사형이면 모두 명사형).
+- cur 는 지금 들어가 있는 문구입니다.
+- keep 이 true 인 항목은 이미 다듬어진 문구입니다. 바꾸지 말고 cur 그대로 돌려줍니다. 같은 계열(fam) 다른 항목의 말투·길이 기준으로 삼습니다.
+- keep 이 false 인 항목은 직역이거나 칸을 넘치는 문구입니다. 반드시 새로 씁니다.
+- 모든 항목을 id 그대로 돌려줍니다.`;
+const WB_COPY_SCHEMA = { type: "object", additionalProperties: false, required: ["items"], properties: { items: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "ko"], properties: { id: { type: "integer" }, ko: { type: "string" } } } } } };
+
+export function initWorkbench({ ipcMain, app, log = () => {}, sceneSettings = () => ({}), recordUsage = () => {}, trust = () => ({}) }) {
+  const root = path.join(app.getPath("userData"), "workbench");
+  const docsDir = path.join(root, "docs"), imgDir = path.join(root, "img");
+  const ensure = () => { fs.mkdirSync(docsDir, { recursive: true }); fs.mkdirSync(imgDir, { recursive: true }); };
+  let win = null, server = null, port = 0, busy = false, locBusy = 0, aiBusy = 0;
+
+  const startServer = () => new Promise((resolve, reject) => {
+    if (server) return resolve(port);
+    const s = http.createServer((req, res) => {
+      try {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (req.method !== "GET") { res.writeHead(405).end(); return; }
+        if (u.pathname === "/" || u.pathname === "/index.html") { res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }); fs.createReadStream(PAGE).pipe(res); return; }
+        const m = /^\/_blob\/([\w.-]+)$/.exec(u.pathname);
+        if (m) {
+          const f = path.join(imgDir, safeId(m[1]));
+          if (!fs.existsSync(f)) { res.writeHead(404).end(); return; }
+          res.writeHead(200, { "content-type": MIME[path.extname(f).slice(1)] || "application/octet-stream", "cache-control": "max-age=31536000, immutable" });
+          fs.createReadStream(f).pipe(res); return;
+        }
+        res.writeHead(404).end();
+      } catch { try { res.writeHead(500).end(); } catch {} }
+    });
+    s.on("error", reject);
+    s.listen(Number(process.env.SEEDHACK_WB_PORT) || 47615, "127.0.0.1", () => { server = s; port = s.address().port; resolve(port); }); // 포트 고정: 화면 설정(localStorage)이 다음에 열 때도 남게
+  });
+
+  const fromHere = (e) => !!win && !win.isDestroyed() && e.sender === win.webContents;
+
+  const openWin = async () => {
+    try {
+      if (!fs.existsSync(PAGE)) return { error: "작업대 화면 파일이 없습니다" };
+      ensure();
+      if (win && !win.isDestroyed()) { win.show(); win.focus(); return { ok: true }; }
+      const p = await startServer();
+      win = new BrowserWindow({ width: 1480, height: 940, title: "🧪 상세페이지 작업대 (시험판) — 씨드핵", autoHideMenuBar: true, webPreferences: { preload: PRELOAD, contextIsolation: true, sandbox: true } });
+      win.on("closed", () => { win = null; });
+      win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//i.test(url)) shell.openExternal(url); return { action: "deny" }; });
+      win.webContents.on("will-navigate", (ev, url) => { if (!url.startsWith(`http://127.0.0.1:${p}/`)) ev.preventDefault(); });
+      win.webContents.on("did-finish-load", () => { try { win.webContents.executeJavaScript(fs.readFileSync(BRIDGE, "utf8")).catch(() => {}); } catch {} });
+      await win.loadURL(`http://127.0.0.1:${p}/`);
+      return { ok: true };
+    } catch (e) { log("warn", `△ 🧪 작업대 열기 실패 (${e?.message || e})`); return { error: String(e?.message || e) }; }
+  };
+  ipcMain.handle("wb:open", openWin);
+
+  // 만든 상세페이지(원본 한글화 결과)를 작업대로 보낸다 — 왼쪽 '중국어 원본'(잠금) · 오른쪽 '한글화 작업'을 같은 높이로 나란히.
+  // p: { jobId } → { ok, n, baked, excluded } | { error }.  AI 를 쓰지 않는다(이미 만든 그림을 복사만).
+  ipcMain.handle("wb:import-job", async (_e, p = {}) => {
+    try {
+      const jobId = safeId(p.jobId); if (!jobId) return { error: "작업을 찾지 못했습니다" };
+      const dir = path.join(app.getPath("userData"), "detail", jobId);
+      const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
+      let plan = readJson(path.join(dir, "plan.json")); const res = readJson(path.join(dir, "result.json")) || {};
+      // 📥 원본만 보내기(p.raw · 2026-12-02 대표님: "받은 그림을 작업대에서 한글화"): 한글화 결과 없이 받은 원본 그림(대표 1장 + 상세 그림)만 놓는다. 한글화는 작업대에서 직접.
+      if (p.raw) {
+        const src = readJson(path.join(dir, "source.json")) || {};
+        const ims = (Array.isArray(src.images) ? src.images : []).map((im) => ({ id: String(im?.id || ""), kind: im?.kind, rel: im?.file ? (path.isAbsolute(im.file) ? (im.file.startsWith(dir + path.sep) ? path.relative(dir, im.file) : path.join("raw", path.basename(im.file))) : String(im.file)) : "" })).filter((x) => x.id && x.rel);
+        const det = ims.filter((x) => x.kind === "detail");
+        const pick = det.length ? [...ims.filter((x) => x.kind === "gallery").slice(0, 1), ...det] : ims.filter((x) => x.kind !== "option");
+        plan = { sections: pick.map((x) => ({ id: x.id, image: x.rel })), product: { name: String(p.name || src.title_ko || src.coupangName || src.title_zh || "") } };
+      }
+      if (!plan?.sections?.length) return { error: "이 작업에는 보낼 그림이 없습니다" };
+      const inDir = (rel) => { const f = path.resolve(dir, String(rel || "")); return rel && f.startsWith(dir + path.sep) && fs.existsSync(f) ? f : null; };
+      ensure();
+      const t0 = Date.now(), r0 = await openWin(); if (r0?.error) return r0; // 창부터 연다(준비하는 동안 빈 화면으로 기다리지 않게)
+      const say = (t) => { try { if (win && !win.isDestroyed()) win.webContents.executeJavaScript(`(function(){var e=document.getElementById("status");if(e){e.textContent=${JSON.stringify(t)};e.className=""}})()`).catch(() => {}); } catch {} };
+      say("한글화 결과를 가져오는 중…");
+      const put = (file) => { const ext = (path.extname(file).slice(1).toLowerCase() || "jpg").replace("jpeg", "jpg"); if (!MIME[ext]) return null; const id = `${Date.now().toString(36)}${crypto.randomBytes(5).toString("hex")}.${ext}`; fs.copyFileSync(file, path.join(imgDir, id)); return "/_blob/" + id; };
+      const pairs = []; let baked = 0, texted = 0, eraseAi = 0, residue = 0, covered = 0, notFlat = 0, unified = 0, oldErase = 0, splitN = 0, locFn = null;
+      const ocr = readJson(path.join(dir, "ocr.json"));
+      let si = 0;
+      for (const s of plan.sections) {
+        say(`한글화 결과를 가져오는 중… ${++si}/${plan.sections.length}`);
+        const ko = inDir(s.image); if (!ko) continue;
+        const orig = inDir(s.overlay?.image) || inDir(`raw/${s.id}.jpg`) || inDir(`raw/${s.id}.png`) || ko;
+        const sz = nativeImage.createFromPath(orig).getSize(); if (!sz.width || !sz.height) continue;
+        const a = put(orig), b = orig === ko ? a : put(ko); if (!a || !b) continue;
+        if (orig !== ko) baked++;
+        const pair = { orig: a, ko: b, w: sz.width, h: sz.height };
+        // ✏️ 텍스트 시안: 원본에서 중국어만 지운 그림 + 구울 때 기록해 둔 한글(위치·색·크기)을 글자로. 고칠 수 있는 글자가 된다.
+        const bl = (s.bake?.layers || []).filter((l) => !l.drop && /[가-힣]/.test(String(l.ko || "")) && l.box && l.box.w > 0 && l.box.h > 0); // 영문·숫자만인 글은 원본에 그대로 남아 있으니 얹지 않는다
+        if (p.text !== false && orig !== ko && bl.length && s.iw > 0 && s.ih > 0) {
+          try {
+            const ob = (ocr?.images || []).find((x) => x.id === s.id)?.boxes || [], zh = ob.filter((x) => !x.latin);
+            if (zh.length) {
+              const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seedhack-wbt-")), out = path.join(tmp, "erased.png");
+              try {
+                // 단색 바탕 글자는 상자째 둘레 색으로 덮는다(자국 없이). 느린 예전 지우기(localizeImage)는 단색이 아닌 글이 있는 장만 돌린다.
+                const { loadBitmap, saveBitmap } = await import("./image.js");
+                const bm0 = loadBitmap(orig), ow0 = s.overlay?.iw || sz.width, kx = bm0.w / ow0;
+                const needOld = (s.overlay?.layers || []).some((m) => { if (!(m.w > 0 && m.h > 0) || !String(m.zh || "").trim()) return false; const py = Math.max(3, Math.round(m.h * kx * 0.2)), pxx = Math.max(2, Math.round(m.h * kx * 0.1)); const a0 = m.x * kx - pxx, b0 = m.y * kx - py, a1 = (m.x + m.w) * kx + pxx, b1 = (m.y + m.h) * kx + py; if (ringBg(bm0, a0, b0, a1, b1)) return false; const bx = splitAt(bm0, a0, b0, a1, b1); return !(bx && ringBg(bm0, a0, b0, bx, b1) && ringBg(bm0, bx, b0, a1, b1)); });
+                let er = null, ef = null;
+                if (needOld) { locFn ||= (await import("./localize.js")).localizeImage; er = await locFn({ file: orig, ocrBoxes: zh, keepBoxes: ob.filter((x) => x.latin), out, ai: !!p.eraseAi, settings: sceneSettings(), log: () => {} }); ef = er?.out && fs.existsSync(er.out) ? er.out : fs.existsSync(out) ? out : null; oldErase++; }
+                {
+                  const bm1 = ef ? loadBitmap(ef) : { data: Buffer.from(bm0.data), w: bm0.w, h: bm0.h };
+                  const flatOf = new Map();
+                  if (bm1.w === bm0.w && bm1.h === bm0.h) {
+                    // 원본에서 시작해 "글자 상자만" 손댄다(예전 지우기는 글자 옆 안내선·점까지 지웠다). 단색 바탕 = 둘레 색으로 덮기, 그 밖 = 그 상자만 예전 지우기 결과에서 가져오기.
+                    const bmE = { data: Buffer.from(bm1.data), w: bm1.w, h: bm1.h }; bm1.data = Buffer.from(bm0.data);
+                    const copyRect = (x0, y0, x1, y1) => { x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(bm1.w, Math.ceil(x1)); y1 = Math.min(bm1.h, Math.ceil(y1)); for (let y = y0; y < y1; y++) bmE.data.copy(bm1.data, (y * bm1.w + x0) * 4, (y * bm1.w + x0) * 4, (y * bm1.w + x1) * 4); };
+                    for (const m of s.overlay?.layers || []) { if (!(m.w > 0 && m.h > 0) || !String(m.zh || "").trim()) continue; const py = Math.max(3, Math.round(m.h * kx * 0.2)), pxx = Math.max(2, Math.round(m.h * kx * 0.1)), x0 = m.x * kx - pxx, y0 = m.y * kx - py, x1 = (m.x + m.w) * kx + pxx, y1 = (m.y + m.h) * kx + py; const bx = splitAt(bm0, x0, y0, x1, y1), cL = bx ? ringBg(bm0, x0, y0, bx, y1) : null, cR = bx ? ringBg(bm0, bx, y0, x1, y1) : null; if (cL && cR && Math.abs(cL[0] - cR[0]) + Math.abs(cL[1] - cR[1]) + Math.abs(cL[2] - cR[2]) > 12) { /* 표의 항목 칸 | 값 칸: 칸마다 제 색으로 덮고, 글자 자리도 칸마다 따로 */ const iL = inkBox(bm0, x0, m.y * kx, bx, (m.y + m.h) * kx, cL), iR = inkBox(bm0, bx, m.y * kx, x1, (m.y + m.h) * kx, cR); fillRect(bm1, x0, y0, bx, y1, cL); fillRect(bm1, bx, y0, x1, y1, cR); if (iL && iR) m.parts = [{ x: iL.x0 / kx, w: (iL.x1 - iL.x0) / kx, bg: cL }, { x: iR.x0 / kx, w: (iR.x1 - iR.x0) / kx, bg: cR }]; flatOf.set(m, cR); covered++; splitN++; continue; } const c = ringBg(bm0, x0, y0, x1, y1); if (c) { const [tx0, tx1] = trimThinEnds(bm0, x0, y0, x1, y1, c), cutL = tx0 !== Math.max(0, Math.floor(x0)), cutR = tx1 !== Math.min(bm1.w, Math.ceil(x1)); fillRect(bm1, cutL ? tx0 - 1 : x0, y0, cutR ? tx1 + 1 : x1, y1, c); if (cutL || cutR) { const nx0 = cutL ? (tx0 + 4) / kx : m.x, nx1 = cutR ? (tx1 - 4) / kx : m.x + m.w; if (nx1 - nx0 > m.h * 0.5) { m.x = nx0; m.w = nx1 - nx0; } /* 글자 자리도 선을 뺀 만큼으로(한글이 선 위에 얹히지 않게) */ } flatOf.set(m, c); covered++; } else { copyRect(x0, y0, x1, y1); notFlat++; } }
+                    saveBitmap(bm1, out);
+                  }
+                  const room = (x, y, w, hh, c) => (c ? { rl: Math.max(0, roomSide(bm1, x * kx, y * kx, (x + w) * kx, (y + hh) * kx, c, -1) / kx - 6) / ow0, rr: Math.max(0, roomSide(bm1, x * kx, y * kx, (x + w) * kx, (y + hh) * kx, c, 1) / kx - 6) / ow0 } : {});
+                  const src = put(fs.existsSync(out) ? out : ef); eraseAi += er?.ai?.billed || 0;
+                  const left = (er?.layers || []).filter((l) => l.erase?.residue && !l.erase.residue.pass).length; residue += left;
+                  if (src) {
+                    // 글자 자리는 "원본의 중국어가 있던 자리"로(구운 그림 속 자리는 AI 가 옮겨 그리기도 해서 로고·아이콘과 겹친다). 원문이 같은 줄을 찾아 묶고, 못 찾으면 구운 그림 속 자리로.
+                    const nz = (t) => String(t || "").replace(/\s+/g, "").replace(/：/g, ":");
+                    const ol = (s.overlay?.layers || []).filter((x) => nz(x.zh) && x.w > 0 && x.h > 0).flatMap((x) => {
+                      const base = { ...x, used: false, bg: flatOf.get(x) || null };
+                      const zm = x.parts ? nz(x.zh).match(/^(.*?:)(.+)$/) : null; if (!zm) return [base];
+                      const ko = String(x.ko || "").trim(), km = ko.match(/^(.*?[:：])\s*(.+)$/) || ko.match(/^(\S+)\s+(.+)$/); // 한글 줄도 항목 | 값으로 나눈다(쌍점 → 없으면 첫 띄어쓰기)
+                      return [{ ...base, zh: zm[1], ko: km ? km[1].replace(/[:：]\s*$/, "") : "항목", x: x.parts[0].x, w: x.parts[0].w, bg: x.parts[0].bg, solo: true }, { ...base, zh: zm[2], ko: km ? km[2] : ko || "내용", x: x.parts[1].x, w: x.parts[1].w, bg: x.parts[1].bg, solo: true }];
+                    });
+                    const ow = s.overlay?.iw || sz.width, oh = s.overlay?.ih || sz.height;
+                    pair.tx = { src, layers: bl.map((l) => {
+                      if (String(l.zh || "").split("\n").map(nz).some((ln) => ln && ol.some((x) => x.solo && (ln.includes(x.zh) || x.zh.includes(ln))))) return null; // 표 줄은 칸마다 따로 얹는다(아래 채움 줄에서)
+                      const st = { text: String(l.ko), zh: String(l.zh || ""), role: String(l.role || ""), bold: l.style?.font === "bold" || Number(l.style?.weight) >= 600, c: /^#[0-9a-f]{6}$/i.test(l.style?.color || "") ? l.style.color : "#141414", al: /^(left|center|right)$/.test(l.style?.align || "") ? l.style.align : "left" };
+                      const lines = String(l.zh || "").split("\n").map(nz).filter(Boolean), mem = [];
+                      for (const ln of lines) { const m = ol.find((x) => !x.used && !x.solo && nz(x.zh) === ln); if (m) { m.used = true; mem.push(m); continue; } const parts = ol.filter((x) => !x.used && !x.solo && (ln.includes(nz(x.zh)) || nz(x.zh).includes(ln))); /* 한 줄이 여러 상자로 나뉘어 읽힌 경우 전부 묶는다 */ parts.forEach((x) => { x.used = true; mem.push(x); }); }
+                      if (mem.length) {
+                        const x0 = Math.min(...mem.map((m) => m.x)), y0 = Math.min(...mem.map((m) => m.y)), x1 = Math.max(...mem.map((m) => m.x + m.w)), y1 = Math.max(...mem.map((m) => m.y + m.h));
+                        const lh = mem.reduce((n, m) => n + m.h, 0) / mem.length;
+                        const cx = (x0 + x1) / 2 / ow; // 정렬은 원본 자리로 정한다(구운 그림의 정렬은 AI 가 바꿔 그린 것일 수 있다): 가운데에 놓인 글만 가운데, 나머지는 왼쪽
+                        return { ...st, al: Math.abs(cx - 0.5) < 0.06 ? "center" : "left", x: x0 / ow, y: y0 / oh, w: (x1 - x0) / ow, h: (y1 - y0) / oh, fs: (lh * 0.9) / ow, at: "orig", bgc: mem.every((m) => m.bg) ? mem[0].bg : null, ...room(x0, y0, x1 - x0, y1 - y0, mem.every((m) => m.bg) ? mem[0].bg : null) };
+                      }
+                      return { ...st, x: l.box.x / s.iw, y: l.box.y / s.ih, w: l.box.w / s.iw, h: l.box.h / s.ih, fs: (Number(l.style?.size) || l.box.h * 0.8) / s.iw, at: "bake" };
+                    }).filter(Boolean) };
+                    // 구울 때 기록이 빠진 줄(지웠는데 얹을 글이 없는 자리)은 줄 단위 번역으로 채운다
+                    const c0 = pair.tx.layers[0]?.c || "#141414";
+                    const rest = ol.filter((m) => { const ko = String(m.ko || "").trim(); return !m.used && ko && !m.drop && !/[一-鿿]/.test(ko) && (/[가-힣]/.test(ko) || m.solo); /* 표의 값 칸은 영문(브랜드 이름)이어도 얹는다 — 칸째 덮었기 때문 */ /* 영문·숫자만인 줄은 원본에 그대로 남아 있다 */ }).sort((p, q) => p.y - q.y);
+                    const blocks = []; // 위아래로 붙은 줄(왼쪽 끝이 나란하고 간격이 좁음)은 한 덩어리로 — 이웃 라벨들과 같은 두 줄짜리가 된다
+                    for (const m of rest) { const side = blocks.find((q) => q.n === 1 && Math.abs(q.y + q.h / 2 - (m.y + m.h / 2)) <= m.h * 0.35 && m.x >= q.x && m.x - (q.x + q.w) <= m.h * 1.2 && Math.abs(q.lh - m.h) <= m.h * 0.3 && !m.solo && !q.solo); /* 한 줄이 옆으로 나뉘어 읽힌 조각은 이어 붙인다 */ if (side) { side.text += " " + String(m.ko).trim(); side.zh += String(m.zh || ""); side.w = m.x + m.w - side.x; side.h = Math.max(side.h, m.y + m.h - side.y); side.lh = Math.max(side.lh, m.h); side.bg = side.bg && m.bg; continue; } const b = blocks.find((q) => Math.abs(q.x - m.x) <= m.h * 0.6 && m.y - (q.y + q.h) <= m.h * 0.7 && m.y >= q.y && Math.abs(q.lh - m.h) <= m.h * 0.3); if (b) { b.text += "\n" + String(m.ko).trim(); b.zh += "\n" + String(m.zh || ""); const x1 = Math.max(b.x + b.w, m.x + m.w); b.x = Math.min(b.x, m.x); b.w = x1 - b.x; b.h = m.y + m.h - b.y; b.n++; b.lh = (b.lh * (b.n - 1) + m.h) / b.n; b.bg = b.bg && m.bg; } else blocks.push({ solo: !!m.solo, text: String(m.ko).trim(), zh: String(m.zh || ""), role: "", /* 줄 단위 기록의 역할 표시는 믿을 수 없다(한 장이 전부 title 로 적혀 있기도) → 모양은 계열을 따른다 */ x: m.x, y: m.y, w: m.w, h: m.h, lh: m.h, n: 1, bg: m.bg, title: false }); }
+                    for (const b of blocks) { const cx = (b.x + b.w / 2) / ow; pair.tx.layers.push({ text: b.text, zh: b.zh, role: b.role, bold: b.title, c: c0, al: Math.abs(cx - 0.5) < 0.06 ? "center" : "left", x: b.x / ow, y: b.y / oh, w: b.w / ow, h: b.h / oh, fs: (b.lh * 0.9) / ow, at: "line", bgc: b.bg || null, ...room(b.x, b.y, b.w, b.h, b.bg) }); }
+                    // 글자 색·굵기는 원본 글자에서 직접 잰다(구운 그림의 색은 AI 가 바꿔 그린 것일 수 있고, 줄 단위로 채운 글은 색 기록이 없다)
+                    const hex2 = (v) => v.toString(16).padStart(2, "0");
+                    for (const l of pair.tx.layers) { if (l.at === "bake" || !l.bgc) continue; const ik = inkBox(bm0, l.x * ow * kx, l.y * oh * kx, (l.x + l.w) * ow * kx, (l.y + l.h) * oh * kx, l.bgc); if (!ik) continue; l.ink = [ik.color[2], ik.color[1], ik.color[0]]; l.c = "#" + hex2(l.ink[0]) + hex2(l.ink[1]) + hex2(l.ink[2]); const lhPx = (l.fs * ow * kx) / 0.9; l.stroke = +(ik.stroke / lhPx).toFixed(3); }
+                    // 굵기: 획 굵기 재기는 작은 글·밝은 글에서 들쭉날쭉하다 → 이 그림의 보통 굵기보다 뚜렷이 굵은 글만 굵게, 나머지는 보통(계열 안에서는 unifySiblings 가 하나로 맞춘다)
+                    { const sv = pair.tx.layers.filter((l) => l.stroke).map((l) => l.stroke).sort((p, q) => p - q), med = sv.length ? sv[Math.floor((sv.length - 1) / 2)] : 0; for (const l of pair.tx.layers) if (l.stroke) l.bold = l.stroke >= 0.17 && l.stroke >= med * 1.3; }
+                    unified += unifySiblings(pair.tx.layers);
+                    pair.tx.layers.forEach((l) => { l.id = "t" + crypto.randomBytes(6).toString("hex"); }); // 나중에 문구만 바꿔 끼울 수 있게
+                    texted++;
+                  }
+                }
+              } finally { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+            }
+          } catch (err) { log("dim", `  🧪 ${s.id} 텍스트 시안 실패 (${String(err?.message || err).slice(0, 80)})`); }
+        }
+        pairs.push(pair);
+      }
+      if (!pairs.length) return { error: "이 작업에는 보낼 그림이 없습니다" };
+      // ✍ 쇼핑몰 말투로 다듬기: 텍스트 시안의 모든 글을 한 번에(계열·줄 수·칸에 들어갈 글자 수를 함께 준다). 같은 내용은 다시 묻지 않게 보관한다.
+      const refine = async () => { let copyHow = "skip"; const changes = [];
+      if (p.copy !== false) {
+        try {
+          const all = []; pairs.forEach((pr, pi) => (pr.tx?.layers || []).forEach((l) => { if (l.at !== "bake" && /[一-鿿]/.test(l.zh || "")) all.push({ l, pi }); }));
+          if (all.length) {
+            const tooLong = (l) => { const m = lineBudget(l); return String(l.text).split("\n").some((t) => [...t].length > m); };
+            const items = all.map(({ l, pi }, i) => ({ id: i, img: pi + 1, fam: l.g ? `${pi + 1}-${l.g}` : "", zh: l.zh, cur: l.text, lines: String(l.text).split("\n").length, max: lineBudget(l), keep: l.at === "orig" && !tooLong(l) })); // 그림 AI 가 이미 쓴 문구(orig)는 칸에 들어가면 그대로 둔다
+            const key = crypto.createHash("sha1").update(JSON.stringify(items) + WB_COPY_SYSTEM).digest("hex").slice(0, 16), cdir = path.join(root, "copy-cache"), cf = path.join(cdir, `${jobId}-${key}.json`);
+            let out = readJson(cf);
+            if (!out) {
+              sceneSettings(); // 설정의 '만드는 AI'(GPT 구독 등)를 글 AI 에도 적용
+              const { runStructured } = await import("./cli.js");
+              const br = readJson(path.join(dir, "brief.json")) || {};
+              const r = await runStructured({ system: WB_COPY_SYSTEM, schema: WB_COPY_SCHEMA, text: JSON.stringify({ product: String(br.product_name_ko || res.title || "").slice(0, 80), type: String(br.product_type || "").slice(0, 80), items }), purpose: "localize-rewrite", timeoutMs: 240000, log });
+              if (r?.ok && Array.isArray(r.result?.items)) { out = r.result; fs.mkdirSync(cdir, { recursive: true }); fs.writeFileSync(cf, JSON.stringify(out)); copyHow = "ai"; } else { copyHow = `fail:${String(r?.error || "빈 결과").slice(0, 60)}`; }
+            } else copyHow = "cache";
+            for (const it of out?.items || []) {
+              const a = all[it.id]; if (!a) continue; const ko = String(it.ko || "").replace(/\\n/g, "\n").trim(), want = items[it.id];
+              if (want.keep || !ko || /[一-鿿]/.test(ko) || ko.split("\n").length !== want.lines) continue;
+              if (ko !== a.l.text) { a.l.text = ko; changes.push({ id: a.l.id, text: ko }); }
+            }
+          }
+        } catch (err) { copyHow = `fail:${String(err?.message || err).slice(0, 60)}`; }
+      }
+      return { copyHow, changes }; };
+      const name = String(res.title || plan.product?.name || "").slice(0, 24);
+      // 앞뒤를 우리 틀로 감싼다: 맨 위 = 상품 한 줄 소개(기획 메모 brief.json), 맨 아래 = 크기와 정보 표 + 적어 둔 내 가게 신뢰 블록. 지어내지 않고 이미 있는 내용만.
+      const str = (v, n) => String(v == null ? "" : v).trim().slice(0, n);
+      const brief = readJson(path.join(dir, "brief.json")) || {};
+      const sents = str(brief.key_appeal, 400).split(/(?<=[.!?요다])\s+/).filter(Boolean);
+      let tr = {}; try { tr = trust() || {}; } catch {}
+      const TR = { company: ["ABOUT US", "회사소개"], guarantee: ["GUARANTEE", "100% 환불보장"], price: ["WHY THIS PRICE", "가격이 저렴한 이유"], lowest: ["BEST PRICE", "최저가 안내"] };
+      const wrap = {
+        type: str(brief.product_type, 60), name: str(brief.product_name_ko || res.title, 60), title: str(sents[0], 120), sub: str(sents.slice(1).join(" "), 200),
+        specs: (Array.isArray(brief.specs) ? brief.specs : []).filter((x) => x && str(x.k, 1) && str(x.v, 1)).slice(0, 10).map((x) => ({ k: str(x.k, 30), v: str(x.v, 80) })),
+        trust: Object.keys(TR).filter((k) => tr[k] && (str(tr[k].title, 1) || str(tr[k].body, 1))).map((k) => ({ eyebrow: TR[k][0], title: str(tr[k].title, 80) || TR[k][1], body: str(tr[k].body, 400), items: (Array.isArray(tr[k].items) ? tr[k].items : []).map((t) => str(t, 80)).filter(Boolean).slice(0, 5) })),
+      };
+      if (process.env.SEEDHACK_WB_DEBUG) { try { fs.writeFileSync(process.env.SEEDHACK_WB_DEBUG, JSON.stringify(pairs.map((x) => x.tx?.layers || null), null, 1)); } catch {} } // 시험용: 글자 배치 계산값을 파일로
+      const r = await openWin(); if (r?.error) return r;
+      await win.webContents.executeJavaScript(`(function(){var go=function(){if(window.__dp&&window.__dp.importPairs){window.__dp.importPairs(${JSON.stringify(pairs)},${JSON.stringify(name)},${JSON.stringify(p.wrap === false ? null : wrap)})}else setTimeout(go,200)};go()})()`, true);
+      // 문구 다듬기는 시안을 먼저 보여 준 뒤에(1분쯤 걸린다) — 끝나면 글자만 바꿔 끼운다. 되돌리기 한 번으로 다듬기 전으로.
+      if (pairs.some((x) => x.tx?.layers?.length)) {
+        say("세 시안을 놓았어요. 문구를 쇼핑몰 말투로 다듬는 중… (1분쯤)");
+        const done = refine().then(({ copyHow, changes }) => {
+          log("dim", `  🧪 문구 다듬기 ${copyHow} · ${changes.length}곳 · ${Math.round((Date.now() - t0) / 1000)}초`);
+          if (win && !win.isDestroyed()) return win.webContents.executeJavaScript(`window.__dp&&window.__dp.retext&&window.__dp.retext(${JSON.stringify(changes)},${JSON.stringify(/^fail/.test(copyHow) ? copyHow.slice(5) : "")})`, true).catch((e) => log("warn", `△ 🧪 문구 바꿔 끼우기 실패 (${String(e?.message || e).slice(0, 120)})`));
+        }).catch(() => {});
+        if (p.wait) await done; // 시험용: 다듬기까지 기다린다
+      }
+      log("info", `🧪 작업대로 보내기 — 그림 ${pairs.length}장(한글화 ${baked}장 · 텍스트 ${texted}장 · 지우기 AI ${eraseAi}회 · 잔상 의심 ${residue}곳) · ${name}`);
+      return { ok: true, n: pairs.length, baked, texted, eraseAi, residue, covered, notFlat, unified, oldErase, splitN, ms: Date.now() - t0, excluded: (plan.excluded || []).length };
+    } catch (e) { log("warn", `△ 🧪 작업대로 보내기 실패 (${e?.message || e})`); return { error: String(e?.message || e).slice(0, 200) }; }
+  });
+
+  ipcMain.handle("wb:doc:get", (e, p = {}) => {
+    if (!fromHere(e)) return null;
+    const f = path.join(docsDir, safeDoc(p.path) + ".json");
+    try { return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null; } catch { return null; }
+  });
+  ipcMain.handle("wb:doc:set", (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    const name = safeDoc(p.path); if (!name) return { error: "이름 없음" };
+    ensure();
+    const f = path.join(docsDir, name + ".json"), tmp = f + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(p.data ?? null)); fs.renameSync(tmp, f); // 쓰다 꺼져도 예전 파일이 남게
+    return { ok: true };
+  });
+  ipcMain.handle("wb:asset:put", (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    const ext = TYPES[String(p.type || "")]; if (!ext) return { error: "사진 파일만 넣을 수 있습니다" };
+    const buf = Buffer.from(p.data || []); if (!buf.length || buf.length > 30 * 1048576) return { error: "파일이 비었거나 너무 큽니다" };
+    ensure();
+    const id = `${Date.now().toString(36)}${crypto.randomBytes(5).toString("hex")}.${ext}`;
+    fs.writeFileSync(path.join(imgDir, id), buf);
+    return { id, sizeBytes: buf.length, contentType: p.type };
+  });
+
+  // 글 AI 한 번 부르기(기존 페이지 고치기 · 경쟁사 참고하기). 그림은 임시 파일로 두고 AI가 직접 열어 본다(cli.js runStructured — 씨드핵의 다른 분석과 같은 길).
+  // p: { prompt, images:[{type,data}], schema } → { result } | { error, code? }
+  ipcMain.handle("wb:sample", async (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    if (aiBusy >= 2) return { error: "앞의 AI 작업이 끝난 뒤 다시 시도해 주세요.", code: "rate_limited" };
+    if (!p.schema || typeof p.schema !== "object") return { error: "이 기능은 아직 씨드핵 창에서 쓸 수 없어요." };
+    const imgs = (Array.isArray(p.images) ? p.images : []).slice(0, 6);
+    aiBusy++;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seedhack-wba-"));
+    try {
+      sceneSettings(); // 설정의 '만드는 AI'(GPT 구독 등)를 글 AI 에도 반영
+      const { runStructured, cliAvailable } = await import("./cli.js");
+      if (!cliAvailable()) return { error: "글 AI 연결이 없습니다. 씨드핵 설정에서 AI 를 먼저 연결해 주세요." };
+      const files = [];
+      for (let i = 0; i < imgs.length; i++) { const ext = TYPES[String(imgs[i]?.type || "")]; if (ext !== "jpg" && ext !== "png") return { error: "읽을 수 없는 그림이 있어요", code: "bad_image" }; const f = path.join(tmp, `${i + 1}.${ext}`); fs.writeFileSync(f, Buffer.from(imgs[i].data || [])); files.push(f); }
+      const text = String(p.prompt || "").slice(0, 200000) + (files.length ? `\n\n그림 파일(위에서부터 그림 1, 2 … 순서). 반드시 모든 파일을 Read 로 열어 본 뒤 답합니다:\n${files.map((f, i) => `그림 ${i + 1}: ${f}`).join("\n")}` : "");
+      const t0 = Date.now();
+      const r = await runStructured({ system: "당신은 쿠팡 상세페이지 제작을 돕는 한국어 도우미입니다. 입력의 지시를 그대로 따르고, 정해진 모양의 JSON 하나만 답합니다.", schema: p.schema, text, allowedTools: files.length ? ["Read"] : null, purpose: "other", timeoutMs: 300000, log });
+      log("dim", `  🧪 작업대 글 AI — 그림 ${files.length}장 · ${Math.round((Date.now() - t0) / 1000)}초 · ${r?.ok ? r.model || "" : `실패 ${String(r?.error || "").slice(0, 80)}`}`);
+      if (!r?.ok || !r.result) return { error: String(r?.error || "AI가 답하지 않았어요").slice(0, 200) };
+      return { result: r.result };
+    } catch (err) { return { error: String(err?.message || err).slice(0, 200) }; }
+    finally { aiBusy--; try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  });
+
+  // 사진 1장의 중국어 지우기. p: { data(Uint8Array), type } → { data(PNG), erased, ai, usd } | { none:true } | { error }
+  ipcMain.handle("wb:erase", async (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    if (busy) return { error: "앞의 사진을 지우는 중입니다. 끝난 뒤 다시 눌러 주세요." };
+    const ext = TYPES[String(p.type || "")];
+    if (ext !== "jpg" && ext !== "png") return { error: "JPG·PNG 사진만 지울 수 있습니다" };
+    busy = true;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seedhack-wb-"));
+    try {
+      const file = path.join(tmp, `src.${ext}`), out = path.join(tmp, "out.png");
+      fs.writeFileSync(file, Buffer.from(p.data || []));
+      const { ocrFile } = await import("./ocr.js");
+      const o = await ocrFile(file, { log: () => {} });
+      let boxes = o?.boxes || [];
+      if (o?.provider === "vision") { try { const { augmentOcr } = await import("./ocr-plus.js"); boxes = (await augmentOcr({ file, boxes, log: () => {} })).boxes || boxes; } catch {} }
+      const zh = boxes.filter((b) => !b.latin);
+      if (!zh.length) return { none: true, provider: o?.provider || "" };
+      const { localizeImage } = await import("./localize.js");
+      const r = await localizeImage({ file, ocrBoxes: zh, keepBoxes: boxes.filter((b) => b.latin), out, ai: !!p.ai, settings: sceneSettings(), log: (...a) => log("dim", `  🧪 ${a.filter((x) => typeof x === "string").join(" ")}`) });
+      const billed = r?.ai?.billed || 0;
+      for (let i = 0; i < billed; i++) { try { recordUsage({ provider: "google", model: r.ai.model || "" }); } catch {} }
+      const res = r?.out && fs.existsSync(r.out) ? r.out : out;
+      if (!fs.existsSync(res)) return { error: "지운 그림을 만들지 못했습니다" };
+      const layers = r?.layers || [];
+      const how = {}; for (const l of layers) { const k = l.erase?.method || l.erased || "?"; how[k] = (how[k] || 0) + 1; }
+      log("info", `🧪 작업대 지우기 — 글 ${layers.length}곳 · AI ${billed}회${r?.ai?.error ? ` · AI 오류 ${String(r.ai.error).slice(0, 80)}` : ""}`);
+      return { data: fs.readFileSync(res), type: "image/png", erased: layers.filter((l) => l.erased !== "kept").length, kept: layers.filter((l) => l.erased === "kept").length, how, ai: { used: !!r?.ai?.used, billed, model: r?.ai?.model || "", error: r?.ai?.error ? String(r.ai.error).slice(0, 160) : "" }, usd: +(billed * 0.039).toFixed(3), promo: !!r?.promo };
+    } catch (err) { log("warn", `△ 🧪 작업대 지우기 실패 (${err?.message || err})`); return { error: String(err?.message || err).slice(0, 200) }; }
+    finally { busy = false; try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  });
+
+  // 사진 1장을 통째로 한글화(원본 한글화의 그리기 엔진 bake.js). 설정의 '만드는 AI'를 그대로 쓴다(GPT 구독이면 장당 과금 없음).
+  // p: { data(Uint8Array), type } → { data(PNG), w, h, engine, usd, texts } | { none:true } | { error, limit? }
+  ipcMain.handle("wb:localize", async (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    if (locBusy >= 2) return { error: "앞의 그림을 한글화하는 중입니다. 끝난 뒤 다시 눌러 주세요." };
+    const ext = TYPES[String(p.type || "")];
+    if (ext !== "jpg" && ext !== "png") return { error: "JPG·PNG 사진만 한글화할 수 있습니다" };
+    locBusy++;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seedhack-wbl-"));
+    try {
+      const { codexLimit } = await import("./codex-bin.js");
+      const t0 = Date.now(), lim0 = codexLimit();
+      if (lim0 && Date.now() - lim0.at < 10 * 60000) return { error: lim0.msg, limit: true };
+      const file = path.join(tmp, `src.${ext}`), out = path.join(tmp, "out.png");
+      fs.writeFileSync(file, Buffer.from(p.data || []));
+      const { ocrFile, ocrImages } = await import("./ocr.js");
+      const o = await ocrFile(file, { log: () => {} });
+      let boxes = o?.boxes || [];
+      if (o?.provider === "vision") { try { const { augmentOcr } = await import("./ocr-plus.js"); boxes = (await augmentOcr({ file, boxes, log: () => {} })).boxes || boxes; } catch {} }
+      const zh = boxes.filter((b) => !b.latin && /[一-鿿]/.test(String(b.text || "")));
+      if (!zh.length) return { none: true };
+      const bk = await import("./bake.js");
+      const auth = await bk.bakeAuth({ settings: sceneSettings() }).catch(() => null);
+      if (!auth) return { error: "그림 AI 연결이 없습니다. 씨드핵 설정에서 '만드는 AI'를 먼저 연결해 주세요.", noAuth: true };
+      const gpt = auth.engine === "codex";
+      let layers = zh.map((b) => ({ zh: String(b.text || ""), mt: String(b.text_ko || ""), ko: String(b.text_ko || ""), x: b.x, y: b.y, w: b.w, h: b.h, role: b.h >= 40 ? "title" : "body" }));
+      let usd = 0;
+      if (!gpt) { // 구글: 그림을 보고 한국어 문구표부터 쓴다
+        const vc = await bk.bakeVisionCopy({ file, ocrLayers: layers, auth, log: () => {} }).catch((err) => ({ ok: false, error: String(err?.message || err) }));
+        usd += vc?.costUsd || 0;
+        if (!vc?.ok || !vc.layers?.length) return { error: `한국어 문구를 쓰지 못했습니다 (${String(vc?.error || "빈 결과").slice(0, 80)})`, usd };
+        if (vc.promo) return { none: true, promo: String(vc.promo_reason || "홍보·정책 그림") };
+        layers = vc.layers;
+      }
+      const vOcr = bk.makeBakeOcr(ocrImages, { log: () => {} });
+      const r = await bk.bakeImage({ file, layers, boxes: zh, w: o?.w || 0, h: o?.h || 0, out, auth, ocr: vOcr, log: (...a) => log("dim", `  🧪 ${a.filter((x) => typeof x === "string").join(" ")}`), id: "wb", free: gpt, brief: null });
+      usd += r?.usd || 0;
+      if (!gpt && r?.usd) { try { recordUsage({ provider: "google", model: "" }); } catch {} }
+      if (!r?.ok || !fs.existsSync(out)) {
+        const lm = codexLimit();
+        if (gpt && lm && lm.at >= t0) return { error: lm.msg, limit: true };
+        return { error: `그림 검수에서 떨어졌습니다 (${String(r?.why || "실패").slice(0, 80)})`, usd };
+      }
+      const texts = (r.layers || layers).filter((l) => String(l.ko || "").trim()).map((l) => ({ zh: String(l.zh || ""), ko: String(l.ko || "") })).slice(0, 60);
+      log("info", `🧪 작업대 한글화 — 글 ${zh.length}곳 · ${gpt ? "GPT 구독" : "구글"} · ${Math.round((Date.now() - t0) / 1000)}초 · ${r.tries}번째에 통과`);
+      return { data: fs.readFileSync(out), type: "image/png", w: o?.w || 0, h: o?.h || 0, engine: auth.engine, usd, tries: r.tries, texts, ms: Date.now() - t0 };
+    } catch (err) { log("warn", `△ 🧪 작업대 한글화 실패 (${err?.message || err})`); return { error: String(err?.message || err).slice(0, 200) }; }
+    finally { locBusy--; try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  });
+
+  // 📷 휴대폰 사진 1장을 스튜디오 사진처럼 다시 찍기(장면 그림 엔진 scene.js). 설정의 '만드는 AI'를 그대로 쓴다(GPT 구독이면 장당 과금 없음).
+  //   wb:studio:info → { engine: "codex"|"google"|…|"" }   wb:studio p: { data(Uint8Array), type } → { data, type, engine, usd, ms } | { error, limit?, noAuth? }
+  let stBusy = 0;
+  const stProv = async () => { const { resolveProvider } = await import("./scene.js"); return resolveProvider({ settings: sceneSettings() }); };
+  ipcMain.handle("wb:studio:info", async (e) => {
+    if (!fromHere(e)) return { error: "no" };
+    try { const pv = await stProv(); return { engine: pv.key ? pv.provider : "" }; } catch { return { engine: "" }; }
+  });
+  ipcMain.handle("wb:studio", async (e, p = {}) => {
+    if (!fromHere(e)) return { error: "no" };
+    if (stBusy >= 2) return { error: "앞의 사진을 다듬는 중입니다. 끝난 뒤 다시 눌러 주세요." };
+    const ext = TYPES[String(p.type || "")];
+    if (ext !== "jpg" && ext !== "png") return { error: "JPG·PNG 사진만 다듬을 수 있습니다" };
+    stBusy++;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "seedhack-wbs-"));
+    try {
+      const { codexLimit } = await import("./codex-bin.js");
+      const t0 = Date.now(), lim0 = codexLimit();
+      const pv = await stProv();
+      if (!pv.key) return { error: "그림 AI 연결이 없습니다. 씨드핵 설정에서 '만드는 AI'를 먼저 연결해 주세요.", noAuth: true };
+      const gpt = pv.provider === "codex";
+      if (gpt && lim0 && Date.now() - lim0.at < 10 * 60000) return { error: lim0.msg, limit: true };
+      const file = path.join(tmp, `src.${ext}`);
+      fs.writeFileSync(file, Buffer.from(p.data || []));
+      const { imageInfo } = await import("./image.js");
+      const info = imageInfo(file), aspect = info.h > info.w * 1.1 ? "4:5" : "1:1";
+      const shot = { id: "studio", purpose: "hero",
+        prompt_ko: "이 사진의 제품을 전문 스튜디오에서 다시 찍은 상업 제품 사진. 제품의 형태·색·구조·비율·부품 수·각도는 입력 사진 그대로. 손·사람·책상·주변 물건은 모두 없앤다. 매끈한 밝은 흰색~연회색 무대, 부드러운 확산 조명, 제품 아래 자연스러운 그림자. 제품 전체가 잘리지 않고 화면 안에 다 보이게, 사방에 여백 10% 이상. 글자·로고·워터마크·테두리 추가 없음.",
+        prompt_en: "Re-shoot the product in this photo as a professional studio product photograph. Keep the product exactly as in the input photo: same shape, color, structure, proportions, number of parts and viewing angle; keep any text or logo printed on the product itself unchanged. Remove any hand, person, desk and surrounding objects. Seamless clean white to very light gray backdrop, soft diffused studio lighting, a natural soft shadow under the product. The ENTIRE product must be fully visible inside the frame, not cropped at any edge, centered, with at least 10% empty margin on every side. Do not add any text, logo, watermark, border or frame." };
+      const { generateScenes } = await import("./scene.js");
+      let billed = 0, model = "";
+      const r = await generateScenes({ productImages: [file], shots: [shot], aspect, n: 1, outDir: path.join(tmp, "out"), settings: sceneSettings(), postProcess: null, retryDelays: [15000], maxAttempts: 3,
+        log: (...a) => log("dim", `  🧪 ${a.filter((x) => typeof x === "string").join(" ")}`), onUsage: (u) => { if (u?.provider !== "codex") { billed++; model = u?.model || ""; try { recordUsage({ provider: u?.provider || "google", model }); } catch {} } } });
+      const f = r?.[0]?.files?.[0];
+      if (!f || !fs.existsSync(f)) {
+        const lm = codexLimit();
+        if (gpt && lm && lm.at >= t0) return { error: lm.msg, limit: true };
+        return { error: `사진을 만들지 못했습니다 (${String(r?.[0]?.error || "빈 결과").slice(0, 100)})` };
+      }
+      log("info", `🧪 작업대 스튜디오 사진 — ${gpt ? "GPT 구독" : pv.provider} · ${Math.round((Date.now() - t0) / 1000)}초`);
+      return { data: fs.readFileSync(f), type: /\.jpe?g$/i.test(f) ? "image/jpeg" : "image/png", engine: pv.provider, usd: +(billed * 0.039).toFixed(3), ms: Date.now() - t0 };
+    } catch (err) { log("warn", `△ 🧪 작업대 스튜디오 사진 실패 (${err?.message || err})`); return { error: String(err?.message || err).slice(0, 200) }; }
+    finally { stBusy--; try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
+  });
+}
