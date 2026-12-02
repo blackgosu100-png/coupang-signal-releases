@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>칸 미리보기</title>
+<!-- 🎨 ➕ 칸 넣기 화면의 미리보기(detail-insert.js 가 iframe 으로 띄운다) — 실제 그리기 코드(render-core.js · base.css)를 그대로 써서, 보이는 대로 들어간다 -->
+<link rel="stylesheet" href="base.css">
+<style>html, body { width: 780px; overflow: hidden; background: #fff; }</style>
+</head><body><div id="root"></div>
+<script src="render-core.js"></script>
+<script src="block-preview.js"></script>
+</body></html>
