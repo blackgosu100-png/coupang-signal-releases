@@ -1,0 +1,23 @@
+// 📑 상세페이지 분석 결과 → 화면에 넣을 HTML(본문). 쿠팡 화면 버튼(preload/coupang.cjs)과 앱 화면(renderer/detail.js)이 같은 모양을 쓴다 — 순수 함수(전자·AI 없음)
+//   모양(CSS)은 쓰는 쪽에 있다: 쿠팡 화면 = coupang.cjs revStyle(.sg-rv.res .lz-*), 앱 화면 = detail.css(.dt-lens .lz-*)
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+export const LENS_KIND = { hook: "눈길 끌기", problem: "고민 공감", solution: "해결 선언", feature: "기능 증명", proof: "신뢰 증거", compare: "비교", usage: "활용 장면", option: "옵션 안내", price: "가격·혜택", urgency: "구매 재촉", guarantee: "보증", spec: "제품 정보", notice: "주의·안내", other: "기타" };
+export function lensBody(r = {}) {
+    const st = r.story, sp = r.spec || {}, urls = r.urls || [];
+    const li = (a) => (a || []).map((x) => `<li>${esc(x)}</li>`).join("");
+    const its = (a, k1, k2) => (a || []).map((x) => `<div class="lz-it"><b>${esc(x[k1])}</b><span>${esc(x[k2])}</span></div>`).join("");
+    const rows = (a, k1, k2) => (a || []).map((x) => `<tr><td>${esc(x[k1])}</td><td>${esc(x[k2])}</td></tr>`).join("");
+    // 그림: 새 결과는 AI 가 본 조각 그대로(p.thumb, 앱이 저장한 작은 그림). 예전 결과는 쿠팡 그림 주소 — 한 장짜리는 통째로, 나눈 그림은 해당 부분만
+    const cdn = (p) => { const u = urls[p.src]; if (!u) return ""; if (!(p.parts > 1)) return `<img class="lz-th" src="${esc(u)}" alt="" loading="lazy">`; const pos = Math.round(((p.part - 1) / (p.parts - 1)) * 100); return `<div class="lz-th cut" style="background-image:url('${esc(u)}');background-position:0 ${pos}%;background-size:100% ${p.parts * 100}%"></div>`; };
+    const thumb = (p) => (p.thumb ? `<img class="lz-th" src="${esc(p.thumb)}" alt="" data-lz-no="${p.no}">` : cdn(p) || `<div class="lz-th none">그림 없음</div>`);
+    const pages = (r.pages || []).map((p) => `<div class="lz-pg">${thumb(p)}<div><h5>${p.no}장<em>${esc(LENS_KIND[p.kind] || "기타")}</em></h5>${p.visible ? `<dl><dt>보이는 것</dt><dd>${esc(p.visible)}</dd><dt>노린 효과</dt><dd>${esc(p.effect)}</dd>${p.copy ? `<dt>쓴 문구</dt><dd>“${esc(p.copy)}”</dd>` : ""}</dl>` : `<div class="sub">이 장은 읽지 못했어요</div>`}</div></div>`).join("");
+  return `      ${st ? `<div class="lz-hero"><div class="k">한눈에 · 이 페이지가 파는 방식</div><div class="big">${esc(st.summary?.formula)}</div><p>${esc(st.summary?.conclusion)}</p><div class="k">내 상세페이지에 바로 할 일</div><ol>${li(st.summary?.todo)}</ol></div>
+      <div data-lens-pinbox></div><div class="lz-two"><div class="box take"><h4>✅ 가져올 점</h4>${its(st.take, "title", "why")}</div><div class="box avoid"><h4>⛔ 피할 점</h4>${its(st.avoid, "title", "why") || `<div class="sub">특별히 없음</div>`}</div></div>
+      <details class="box"><summary>🧭 위에서 아래로 어떤 순서로 설득하나 (${(st.flow || []).length}단계)</summary><div class="lz-flow">${(st.flow || []).map((f) => `<i>${f.from === f.to ? `${f.from}장` : `${f.from}~${f.to}장`}</i><b>${esc(f.stage)}</b><span>${esc(f.note)}</span>`).join("")}</div>${st.formula_note ? `<p class="lz-it"><span>${esc(st.formula_note)}</span></p>` : ""}</details>
+      <details class="box"><summary>🎯 무엇을 내세워 파나 (${(st.appeals || []).length}가지)</summary>${its(st.appeals, "title", "how")}</details>
+      <details class="box"><summary>🤝 믿게 만드는 장치 ${(st.trust || []).length}개 · 빠진 것 ${(st.missing || []).length}개</summary><table class="lz-t">${rows(st.trust, "item", "how")}</table>${(st.missing || []).length ? `<h4 style="margin:12px 0 0">빠진 것</h4><ul class="lz-ul">${li(st.missing)}</ul>` : ""}</details>`
+      : `<div class="note">전체 흐름 정리는 실패했어요(${esc(r.storyError || "AI 응답 없음")}). 장별 설명은 아래에서 볼 수 있어요. 「다시 분석」을 눌러 보세요.</div>`}
+      <details class="box"><summary>📋 상품 스펙 ${(sp.specs || []).length}개 · 판매자 주장 ${(sp.claims || []).length}개</summary>${(sp.specs || []).length ? `<table class="lz-t">${rows(sp.specs, "name", "value")}</table>` : `<div class="sub">그림에 적힌 스펙을 찾지 못했어요</div>`}${(sp.claims || []).length ? `<h4 style="margin:12px 0 0">판매자가 내세우는 말</h4><ul class="lz-ul">${li(sp.claims)}</ul>` : ""}${(sp.unknowns || []).length ? `<h4 style="margin:12px 0 0">페이지에 안 나온 정보</h4><ul class="lz-ul">${li(sp.unknowns)}</ul>` : ""}</details>
+      <details class="box"><summary>🖼 장별 설명 (${(r.pages || []).length}장)</summary>${pages}</details>
+      <div class="lz-foot"><span>AI가 그림을 읽어 정리한 내용이라 틀린 곳이 있을 수 있어요. 문장·사진은 그대로 쓰지 말고 구조만 참고하세요.${r.missed ? ` · 못 읽은 장 ${r.missed}개` : ""}</span><button type="button" class="x" data-lens-again>다시 분석</button></div>`;
+}
