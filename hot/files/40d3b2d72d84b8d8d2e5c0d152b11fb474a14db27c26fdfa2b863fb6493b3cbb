@@ -1,0 +1,254 @@
+// 📑 상세페이지 분석(2026-11-26) — 쿠팡 상품 화면의 상세 이미지를 장별로 읽고, 설득 구조·스펙·벤치마킹 포인트를 정리한다.
+//   ① 자르기(숨은 창): 상세 이미지를 폭 780 으로 그려, 너무 긴 그림은 세로 PIECE_H 씩 나눠 "장"으로 만든다(webp 도 됨)
+//   ② 장별 읽기(비전, 6장씩 묶어 부름): 장마다 보이는 것 · 노린 효과 · 쓴 문구 + 그 장에 적힌 스펙·주장
+//   ③ 종합(글만): 한눈에(설득 공식·결론·할 일 3개) · 섹션 흐름 · 소구 전략 · 신뢰 요소 · 빠진 것 · 가져올 것/피할 것 · 스펙 표
+// 🧲 템플릿 저장(reference.js)은 "디자인 손잡이"를 뽑고, 이건 사람이 읽을 "분석 보고서"를 만든다. 문장·사진은 복사용이 아니라 설명용.
+// 서버 중계(수강생 PC)에서도 돌도록 용도 이름은 서버가 이미 받는 것(ref-vision · other)만 쓴다.
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { runStructured } from "./cli.js";
+
+const noop = () => {};
+import { routeProductUrl, buildKoRaw } from "./site-core.js";
+const W = 780, PIECE_H = 1700, MAX_PIECES = 36, BATCH = 6;
+const S = (v, n = 400) => (v == null ? "" : String(v)).replace(/\s+/g, " ").trim().slice(0, n);
+
+// ① 그림 한 장씩 숨은 창에 그려 세로로 나눠 저장 → [{ no, file, src(원본 순번 0부터), part, parts }]
+export async function slicePieces(files, outDir, { max = MAX_PIECES } = {}) {
+  const { BrowserWindow } = await import("electron");
+  fs.mkdirSync(outDir, { recursive: true });
+  const win = new BrowserWindow({ show: false, width: W, height: PIECE_H, useContentSize: true, enableLargerThanScreen: true, webPreferences: { offscreen: true, webSecurity: false } });
+  const out = [];
+  try {
+    for (const [i, f] of files.entries()) {
+      if (out.length >= max) break;
+      const html = `<html><body style="margin:0;background:#fff;overflow:hidden"><div id="r" style="width:${W}px"><img src="${pathToFileURL(f).href}" style="display:block;width:${W}px"></div></body></html>`;
+      await win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+      const h = await win.webContents.executeJavaScript(`new Promise((res) => { const i = document.images[0]; const done = () => res(i.naturalWidth ? i.offsetHeight : 0); if (i.complete) done(); else { i.onload = done; i.onerror = () => res(0); } })`);
+      if (!h || h < 60) continue;
+      // 조금 넘치는 정도(1.25배)는 한 장으로, 그 이상은 같은 높이로 고르게 나눈다
+      const parts = h <= PIECE_H * 1.25 ? 1 : Math.ceil(h / PIECE_H), ph = Math.ceil(h / parts);
+      if (parts === 1 && h !== PIECE_H) win.setContentSize(W, Math.min(h, Math.round(PIECE_H * 1.25)));
+      else win.setContentSize(W, ph);
+      for (let p = 0; p < parts && out.length < max; p++) {
+        await win.webContents.executeJavaScript(`document.getElementById("r").style.transform="translateY(-${p * ph}px)"`);
+        await new Promise((r) => setTimeout(r, 170));
+        let im = await win.webContents.capturePage();
+        const sz = im.getSize();
+        if (sz.width > W) im = im.resize({ width: W, quality: "best" }); // 레티나(2배) 캡처는 폭 780 으로
+        const no = out.length + 1, file = path.join(outDir, `p-${String(no).padStart(2, "0")}.jpg`);
+        fs.writeFileSync(file, im.toJPEG(80));
+        // 결과 화면용 작은 그림(AI 가 본 그 조각 그대로) — 원본 주소로는 짧은 글자 띠·잘린 조각이 제대로 안 보였다
+        let thumb = ""; try { const t = im.resize({ width: 168, quality: "good" }); thumb = "data:image/jpeg;base64," + t.toJPEG(62).toString("base64"); } catch {}
+        out.push({ no, file, src: i, part: p + 1, parts, thumb });
+      }
+    }
+  } finally { try { win.destroy(); } catch {} }
+  return out;
+}
+
+const o = (props, req = Object.keys(props)) => ({ type: "object", additionalProperties: false, required: req, properties: props });
+const str = { type: "string" };
+const arr = (items, max) => ({ type: "array", maxItems: max, items });
+
+// ② 장별 읽기
+export const LENS_PAGE_SYSTEM = `당신은 쿠팡 상세페이지를 뜯어보는 분석가입니다. 잘 팔리는 다른 판매자의 상세페이지를 한 장씩 보고, 초보 판매자가 "이 장이 왜 여기 있는지" 이해하도록 설명합니다.
+입력: 상세페이지를 위에서 아래 순서로 자른 그림 파일 여러 장(장 번호 포함). 반드시 모든 파일을 Read 로 열어 본 뒤 답합니다.
+장마다 쓸 것:
+- no: 입력에 적힌 장 번호 그대로.
+- visible: 그 장에 실제로 보이는 것을 1~2문장으로(사진 속 장면·표·도식·큰 글자). 보이지 않는 것은 짐작해 쓰지 않습니다.
+- effect: 그 장이 구매자 마음에 노리는 효과를 1문장으로(예: 치수 불안 해소, 가격 납득, 후기로 신뢰 쌓기).
+- copy: 그 장에서 가장 크게 쓴 문구 1~2개를 보이는 그대로. 글이 없으면 "".
+- kind: 그 장의 역할 하나 — hook(첫 화면·눈길 끌기) / problem(고객 고민·공감) / solution(해결 선언) / feature(기능·장점 증명) / proof(후기·판매 실적·인증) / compare(다른 제품·예전 방식과 비교) / usage(쓰는 모습·활용처) / option(종류·옵션·사이즈 안내) / price(가격·혜택·할인) / urgency(지금 사야 하는 이유) / guarantee(환불·보증·A/S) / spec(제품 정보 표·소재) / notice(주의사항·배송 안내) / other
+그리고 이 묶음 전체에서:
+- specs: 그림에 글자로 적힌 제품 사양(이름·값). 예 { name: "소재", value: "HIPS" }. 적힌 것만.
+- claims: 판매자가 내세우는 주장 문장(효과·실적·보증 등)을 짧게. 적힌 것만.
+말투: 쉬운 한국어, "~한다/~이다"체. 전문 용어는 풀어서. 응답은 JSON 만.`;
+const KINDS = ["hook", "problem", "solution", "feature", "proof", "compare", "usage", "option", "price", "urgency", "guarantee", "spec", "notice", "other"];
+export const KIND_KO = { hook: "눈길 끌기", problem: "고민 공감", solution: "해결 선언", feature: "기능 증명", proof: "신뢰 증거", compare: "비교", usage: "활용 장면", option: "옵션 안내", price: "가격·혜택", urgency: "구매 재촉", guarantee: "보증", spec: "제품 정보", notice: "주의·안내", other: "기타" };
+export const LENS_PAGE_SCHEMA = o({
+  pages: { type: "array", minItems: 1, maxItems: BATCH, items: o({ no: { type: "integer" }, visible: str, effect: str, copy: str, kind: { type: "string", enum: KINDS } }) },
+  specs: arr(o({ name: str, value: str }), 20),
+  claims: arr(str, 12),
+});
+
+// ③ 종합
+export const LENS_STORY_SYSTEM = `당신은 쿠팡 로켓그로스 판매자를 가르치는 상세페이지 코치입니다. 한 경쟁 상품의 상세페이지를 장별로 읽은 기록을 받아, 초보 판매자가 자기 상세페이지를 만들 때 바로 써먹을 수 있는 분석을 씁니다.
+입력: 상품 이름·카테고리, 장별 기록(장 번호 · 역할 · 보이는 것 · 노린 효과 · 문구), 그림에서 읽은 스펙과 주장.
+쓸 것:
+1) summary — 맨 위 "한눈에".
+ - formula: 이 페이지의 설득 뼈대 이름을 쉬운 말로(예: "문제 공감 → 해결", "기능 나열형", "후기·실적 앞세우기", "가격 납득형", "비교 우위형"). 영어 약자만 쓰지 말고 뜻을 함께.
+ - conclusion: 이 페이지가 어떻게 팔고 있는지 1~2문장.
+ - todo: 내 상세페이지에 당장 적용할 일 3개. 각 항목은 "~하기"로 끝나는 구체적인 행동.
+2) flow — 장 번호를 묶어 위→아래 흐름으로. 항목마다 from·to(장 번호), stage(단계 이름 2~8자), note(그 구간이 하는 일 1문장). 모든 장이 어느 한 구간에 들어가게.
+3) formula_note — 왜 그 설득 뼈대라고 봤는지 2~3문장(어느 장이 근거인지 장 번호로).
+4) appeals — 이 페이지가 미는 핵심 소구 2~4개. title(무엇을 미는가), how(어떤 장면·숫자·비교로 미는가, 장 번호 포함).
+5) trust — 신뢰를 만드는 데 쓴 것 목록. item(종류: 후기·판매 실적·수치·인증·보증·소재 정보 등), how(어떻게 보여 주는가).
+6) missing — 있었으면 더 설득됐을 텐데 빠진 것 1~4개(예: 공인 인증, 실제 사용 영상, 치수 도면).
+7) take — 가져올 점 2~3개. title(한 줄), why(왜 효과적이고 내 페이지에 어떻게 옮기나).
+8) avoid — 따라 하면 안 되는 점 1~3개. title, why. 특히 근거를 댈 수 없는 실적·순위·"오늘만" 같은 재촉 문구, 다른 회사 후기·사진 인용, 허위·과장 표현은 쿠팡 정책과 표시광고법 위험이 있으니 짚어 줍니다.
+9) spec — specs(중복을 합쳐 정리한 사양 표), unknowns(구매자가 궁금해할 텐데 페이지에 안 나온 정보 0~5개), claims(판매자 주장을 중복 없이 4~8개).
+규칙: 입력 기록에 없는 사실을 지어내지 않습니다. 이 상품의 문장을 그대로 베껴 쓰라고 권하지 않습니다(구조와 각도만). 쉬운 한국어, 짧은 문장. 응답은 JSON 만.`;
+const tw = o({ title: str, why: str });
+export const LENS_STORY_SCHEMA = o({
+  summary: o({ formula: str, conclusion: str, todo: { type: "array", minItems: 3, maxItems: 3, items: str } }),
+  flow: { type: "array", minItems: 2, maxItems: 14, items: o({ from: { type: "integer" }, to: { type: "integer" }, stage: str, note: str }) },
+  formula_note: str,
+  appeals: { type: "array", minItems: 1, maxItems: 4, items: o({ title: str, how: str }) },
+  trust: arr(o({ item: str, how: str }), 8),
+  missing: arr(str, 4),
+  take: { type: "array", minItems: 1, maxItems: 3, items: tw },
+  avoid: arr(tw, 3),
+  spec: o({ specs: arr(o({ name: str, value: str }), 24), unknowns: arr(str, 5), claims: arr(str, 8) }),
+});
+
+// 장별 결과 다듬기(순수): 묶음 결과들 → 장 번호 순, 빠진 장은 빈 설명으로
+export function mergePages(pieces, batches) {
+  const by = new Map();
+  for (const b of batches) for (const p of b?.pages || []) { const no = Number(p.no); if (no >= 1 && !by.has(no)) by.set(no, { no, visible: S(p.visible, 300), effect: S(p.effect, 200), copy: S(p.copy, 160), kind: KINDS.includes(p.kind) ? p.kind : "other" }); }
+  return pieces.map((pc) => ({ ...(by.get(pc.no) || { no: pc.no, visible: "", effect: "", copy: "", kind: "other" }), src: pc.src, part: pc.part, parts: pc.parts, ...(pc.thumb ? { thumb: pc.thumb } : {}) }));
+}
+// 분석 결과 → 「내 상세페이지 만들기」 기획서·카피 입력에 붙이는 벤치마킹 메모(구조·순서만 — 사실·수치·문장은 넘기지 않는다: 장별 문구·스펙·판매자 주장은 뺀다)
+export function lensGuide(r = {}) {
+  const st = r?.story; if (!st) return "";
+  const L = [`[벤치마킹 분석 메모 — 쿠팡에서 잘 팔리는 다른 판매자 상세페이지${r.name ? ` 「${S(r.name, 40)}」` : ""}${r.category ? `(${S(r.category, 40)})` : ""}를 뜯어본 결과]`,
+    "- 이 메모에서는 설득 순서·보여 주는 방식만 가져옵니다. 그 상품의 사실·수치·문장은 쓰지 않고, 우리 상품 입력에서 확인되는 내용으로만 채웁니다.",
+    "- 우리 상품과 종류가 다르면 순서와 장치(예: 사용 전후 비교, 고민 공감 → 해결)만 참고합니다."];
+  if (S(st.summary?.formula, 80)) L.push(`- 설득 공식: ${S(st.summary.formula, 80)}`);
+  const flow = (st.flow || []).map((f) => S(f.stage, 20)).filter(Boolean); if (flow.length >= 2) L.push(`- 위에서 아래 순서: ${flow.slice(0, 12).join(" → ")}`);
+  const it = (a, n) => (a || []).slice(0, n).map((x) => S(x.title, 60)).filter(Boolean); // 제목만 — 이유(why)에는 그 상품의 수치·문구가 섞여 있어 넘기지 않는다
+  const take = it(st.take, 5); if (take.length) L.push("- 가져올 점(우리 상품에 해당할 때만):", ...take.map((x) => `  · ${x}`));
+  const avoid = it(st.avoid, 5); if (avoid.length) L.push("- 피할 점(우리 페이지에는 넣지 말 것):", ...avoid.map((x) => `  · ${x}`));
+  const miss = (st.missing || []).map((x) => S(x, 70)).filter(Boolean).slice(0, 4); if (miss.length) L.push(`- 그 페이지에 빠져 있던 것(우리 입력에 근거가 있으면 넣으면 유리): ${miss.join(" / ")}`);
+  return L.join("\n");
+}
+export function mergeSpecs(batches) {
+  const specs = [], seen = new Set(), claims = [], cs = new Set();
+  for (const b of batches) {
+    for (const s of b?.specs || []) { const name = S(s.name, 30), value = S(s.value, 120); const k = name.replace(/\s/g, ""); if (!name || !value || seen.has(k)) continue; seen.add(k); specs.push({ name, value }); }
+    for (const c of b?.claims || []) { const t = S(c, 140); const k = t.replace(/[\s.,!]/g, "").slice(0, 16); if (!t || cs.has(k)) continue; cs.add(k); claims.push(t); }
+  }
+  return { specs, claims };
+}
+// 흐름 구간 다듬기(순수): 장 범위를 1~n 안으로, 순서대로
+export function cleanFlow(flow, n) {
+  return (Array.isArray(flow) ? flow : []).map((f) => { let a = Math.max(1, Math.min(n, Number(f.from) || 1)), b = Math.max(1, Math.min(n, Number(f.to) || a)); if (b < a) [a, b] = [b, a]; return { from: a, to: b, stage: S(f.stage, 20), note: S(f.note, 200) }; }).filter((f) => f.stage).sort((x, y) => x.from - y.from);
+}
+
+// 본체: files(상세 이미지, 순서대로) → { ok, pages, story, spec, cost, ms }
+export async function analyzePage({ files, outDir, name = "", category = "", model = process.env.SEEDHACK_LENS_MODEL || "sonnet", log = noop, prog = noop } = {}) {
+  const t0 = Date.now();
+  if (!Array.isArray(files) || !files.length) return { error: "상세 이미지가 없습니다" };
+  prog("slice", "그림을 장별로 나누는 중", 0.02);
+  const pieces = await slicePieces(files, path.join(outDir, "pieces"));
+  if (!pieces.length) return { error: "상세 이미지를 열지 못했습니다" };
+  log("dim", `  📑 상세페이지 분석 · 그림 ${files.length}장 → ${pieces.length}장으로 나눔`);
+  // ② 6장씩, 한 번에 2묶음까지 같이
+  const groups = []; for (let i = 0; i < pieces.length; i += BATCH) groups.push(pieces.slice(i, i + BATCH));
+  const results = new Array(groups.length).fill(null); let usd = 0, done = 0, lastErr = "";
+  const runOne = async (gi) => {
+    const g = groups[gi];
+    const text = [`상품: ${name || "(이름 없음)"}${category ? ` · ${category}` : ""}`, `상세페이지 전체 ${pieces.length}장 중 ${g[0].no}~${g[g.length - 1].no}장입니다. 아래 파일을 모두 Read 로 열어 보세요:`, ...g.map((p) => `- ${p.no}장: ${p.file}`)].join("\n");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await runStructured({ purpose: "ref-vision", system: LENS_PAGE_SYSTEM, schema: LENS_PAGE_SCHEMA, text, model, timeoutMs: 240000, allowedTools: ["Read"], log });
+      if (r?.ok) { results[gi] = r.result; usd += Number(r.costUsd) || 0; break; }
+      lastErr = r?.error || "응답 없음";
+      if (/한도|로그인|판매자ID|승인/.test(lastErr)) break; // 다시 해도 같은 결과
+    }
+    done++; prog("pages", `장별 읽기 ${Math.min(pieces.length, done * BATCH)}/${pieces.length}장`, done / groups.length);
+  };
+  let next = 0; await Promise.all([0, 1].map(async () => { while (next < groups.length) await runOne(next++); }));
+  const okBatches = results.filter(Boolean);
+  if (!okBatches.length) return { error: `그림을 읽지 못했습니다 (${lastErr})` };
+  const pages = mergePages(pieces, okBatches), raw = mergeSpecs(okBatches);
+  // ③ 종합
+  prog("story", "전체 흐름과 벤치마킹 포인트 정리 중", 0.1);
+  const L = [`상품: ${name || "(이름 없음)"}`, category ? `카테고리: ${category}` : "", `총 ${pages.length}장`, "", "[장별 기록]"];
+  for (const p of pages) L.push(`${p.no}장 [${KIND_KO[p.kind]}] 보이는 것: ${p.visible || "(읽지 못함)"} / 효과: ${p.effect} / 문구: ${p.copy || "없음"}`);
+  L.push("", "[그림에서 읽은 스펙]", ...(raw.specs.length ? raw.specs.map((s) => `- ${s.name}: ${s.value}`) : ["(없음)"]), "", "[판매자 주장]", ...(raw.claims.length ? raw.claims.map((c) => `- ${c}`) : ["(없음)"]));
+  let story = null, storyErr = "";
+  const rs = await runStructured({ purpose: "other", system: LENS_STORY_SYSTEM, schema: LENS_STORY_SCHEMA, text: L.filter((x) => x !== "").join("\n"), model, timeoutMs: 240000, log });
+  if (rs?.ok) { story = rs.result; usd += Number(rs.costUsd) || 0; } else storyErr = rs?.error || "응답 없음";
+  const spec = story?.spec?.specs?.length ? { specs: story.spec.specs.map((s) => ({ name: S(s.name, 30), value: S(s.value, 120) })).filter((s) => s.name && s.value), unknowns: (story.spec.unknowns || []).map((x) => S(x, 80)).filter(Boolean), claims: (story.spec.claims || []).map((x) => S(x, 140)).filter(Boolean) } : { specs: raw.specs, unknowns: [], claims: raw.claims.slice(0, 8) };
+  if (story) { story = { ...story, flow: cleanFlow(story.flow, pages.length) }; delete story.spec; }
+  const out = { ok: true, version: 1, at: Date.now(), name: S(name, 80), category: S(category, 60), imageCount: files.length, pages, story, storyError: story ? "" : storyErr, spec, missed: pages.filter((p) => !p.visible).length, model, usd: Math.round(usd * 1000) / 1000, ms: Date.now() - t0 };
+  log("go", `■ 📑 상세페이지 분석 · ${pages.length}장 · ${(out.ms / 1000).toFixed(0)}초${usd ? ` · $${out.usd.toFixed(3)}` : ""}${story ? "" : ` · 종합 실패(${storyErr})`}`);
+  return out;
+}
+
+// ── 주소로 분석: 주소 가르기 · 모은 그림에서 상세 이미지 고르기(순수 함수) ──
+export function lensRoute(input) {
+  const raw = String(input || "").trim(); if (!raw) return { error: "주소를 넣어 주세요" };
+  const m = raw.match(/https?:\/\/[^\s"'<>]+/i) || raw.match(/(?:[\w-]+\.)+[a-z]{2,}(?:\/[^\s"'<>]*)?/i); if (!m) return { error: "상품 화면 주소를 넣어 주세요 — 예) https://smartstore.naver.com/가게/products/123" };
+  let u; try { u = new URL(/^https?:/i.test(m[0]) ? m[0] : `https://${m[0]}`); } catch { return { error: "주소를 읽지 못했어요" }; }
+  const host = u.hostname.toLowerCase();
+  if (!/^https?:$/.test(u.protocol) || /^(localhost|127\.|10\.|192\.168\.|\[)/.test(host) || !host.includes(".")) return { error: "인터넷 상품 화면 주소만 됩니다" };
+  if (/(^|\.)figma\.com$/.test(host)) { // 피그마: 프로토타입 주소(또는 디자인 주소 + node-id) → 화면 폭에 맞춰 세로로 내려가는 프로토타입 주소로
+    const m = u.pathname.match(/^\/(proto|design|file)\/([A-Za-z0-9]{10,40})/), node = u.searchParams.get("node-id") || "";
+    if (!m) return { error: "피그마는 프로토타입 주소(오른쪽 위 ▶ 로 연 화면의 주소)를 넣어 주세요" };
+    if (!/^\d+[-:]\d+$/.test(node)) return { error: "피그마 주소에 화면 번호(node-id)가 없어요 — 분석할 화면(프레임)을 고른 뒤 ▶ 로 연 주소를 넣어 주세요" };
+    const pg = u.searchParams.get("page-id") || "";
+    return { site: "figma", url: `https://www.figma.com/proto/${m[2]}/x?node-id=${node.replace(":", "-")}${/^\d+[:-]\d+$/.test(pg) ? `&page-id=${encodeURIComponent(pg)}` : ""}&scaling=scale-down-width&content-scaling=fixed&hide-ui=1` };
+  }
+  if (/(^|\.)coupang\.com$/.test(host)) return { error: "쿠팡 상품은 쿠팡 탭에서 그 상품을 열고 오른쪽의 📑 상세페이지 분석 버튼을 눌러 주세요" };
+  if (/(^|\.)(1688\.com|taobao\.com|tmall\.com|tmall\.hk)$/.test(host)) return { error: "1688·타오바오 주소는 아직 안 돼요 — 지금은 한국 쇼핑몰(네이버·오늘의집·자사몰 등) 주소만 됩니다" };
+  const rt = routeProductUrl(u.href); // 네이버·오늘의집은 주소를 깔끔하게(추적 꼬리표 제거), 그 밖은 그대로
+  u.hash = "";
+  return rt.site === "naver" || rt.site === "ohou" ? { site: rt.site, url: rt.url } : { site: "", url: u.href.slice(0, 600) };
+}
+// 모은 그림 중 상세 이미지 고르기 → { urls, name, category }
+//   ① 「주소로 만들기」와 같은 규칙(site-core buildKoRaw: 상세 구역 + 세로로 이어진 큰 그림 묶음, 대표 사진·안내 그림 제외) ② 2장 미만이면 화면에 크게 보이는 그림(폭 400 이상, 머리·꼬리·후기 구역 제외)을 위에서 아래로
+export function lensPick(site, page) {
+  let raw = null; try { raw = buildKoRaw(site, page || {}); } catch {}
+  const name = S(raw?.title_ko || page?.h1 || page?.og?.title || page?.title, 80), category = S(raw?.category, 60);
+  const smart = (raw?.detailImages || []).map((x) => x.url).filter((u) => /^https?:/i.test(u));
+  if (smart.length >= 2) return { urls: smart.slice(0, 40), name, category, how: "상세 구역" };
+  const seen = new Set(), ok = (im) => im.u && /^https?:/i.test(im.u) && !/\.svg(\?|$)/i.test(im.u) && im.zone !== "skip" && im.zone !== "gallery" && (im.rw >= 400 || (!im.rw && im.w >= 600)) && (im.h ? im.h >= 100 : im.rh >= 100);
+  const urls = (page?.imgs || []).filter(ok).sort((a, b) => a.top - b.top || a.left - b.left).filter((im) => { const k = im.u.split("?")[0]; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 40).map((im) => im.u);
+  return { urls: urls.length >= smart.length ? urls : smart, name, category, how: "큰 그림" };
+}
+
+// ── 화면 찍기(피그마 프로토타입처럼 그림 주소가 없는 화면): 숨은 창(폭 780)에서 위에서 아래로 내려가며 한 화면씩 찍는다 → { files, title } | { error, wall }
+//   끝 = 내려도 화면이 그대로일 때. 쿠키 안내 띠는 지운다. 로그인 화면으로 넘어가면 { wall: "login" }
+export async function lensShots({ url, outDir, session = null, max = MAX_PIECES, prog = noop, log = noop } = {}) {
+  const { BrowserWindow } = await import("electron");
+  const H = 1600, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  fs.mkdirSync(outDir, { recursive: true });
+  const win = new BrowserWindow({ show: false, width: W, height: H, useContentSize: true, enableLargerThanScreen: true, webPreferences: { offscreen: true, backgroundThrottling: false, sandbox: true, contextIsolation: true, ...(session ? { session } : {}) } });
+  win.webContents.setAudioMuted(true); win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const sig = (im) => im.resize({ width: 24, height: 48, quality: "good" }).toBitmap(); // 화면이 같은지 비교용(작게 줄인 점들)
+  const same = (a, b) => { if (!a || !b || a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i += 4) d += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]); return d / (a.length / 4) < 2.2; };
+  const mostly = (a, b) => { if (!a || !b || a.length !== b.length) return false; let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 40) n++; return n / (a.length / 4) < 0.4; };
+  const flat = (a) => { let mn = 255, mx = 0; for (let i = 0; i < a.length; i += 4) { mn = Math.min(mn, a[i], a[i + 1], a[i + 2]); mx = Math.max(mx, a[i], a[i + 1], a[i + 2]); } return mx - mn < 12; };
+  const shot = async () => { let im = await win.webContents.capturePage(); if (im.getSize().width > W) im = im.resize({ width: W, quality: "best" }); return im; };
+  try {
+    prog("download", "화면을 여는 중", 0.05);
+    await Promise.race([win.loadURL(url).catch(() => {}), sleep(30000)]);
+    // 그려질 때까지: 캔버스가 생기고, 연달아 찍은 두 장이 거의 같고, 한 가지 색 화면이 아닐 때(최대 40초)
+    let prev = null, ready = false, title = "";
+    for (let i = 0; i < 20 && !ready; i++) {
+      await sleep(2000);
+      const st = await win.webContents.executeJavaScript(`(() => { for (const b of document.querySelectorAll("button")) { if (!/쿠키|cookie/i.test(b.textContent || "")) continue; let p = b; while (p.parentElement && p.parentElement.offsetHeight > 0 && p.parentElement.offsetHeight <= 200) p = p.parentElement; p.style.display = "none"; } return { url: location.href, title: document.title, canvas: document.querySelectorAll("canvas").length, text: (document.body?.innerText || "").slice(0, 300) }; })()`, true).catch(() => null);
+      if (st && (/\/login|\/signup/i.test(st.url) || (!st.canvas && /log in|로그인|sign up/i.test(st.text)))) return { error: "피그마가 로그인을 요구해요. 파일 공유를 「링크가 있는 모든 사용자 — 보기 가능」으로 바꾸거나, 「보이는 창으로 열기」에서 로그인한 뒤 다시 눌러 주세요", wall: "login" };
+      title = S(st?.title, 80);
+      const im = await shot(), s = sig(im);
+      if (st?.canvas && prev && !flat(s) && !flat(prev) && mostly(prev, s)) ready = true; // 시안 안에 움직이는 그림(영상·GIF)이 있어도 나머지가 멈췄으면 다 그려진 것
+      prev = s; prog("download", "화면이 다 그려지길 기다리는 중", 0.05 + i * 0.01);
+    }
+    if (!ready) return { error: "피그마 화면이 그려지지 않았어요 — 주소가 맞는지, 파일이 「링크가 있는 모든 사용자 — 보기 가능」인지 확인해 주세요", wall: "blocked" };
+    const files = []; let last = null;
+    for (let n = 0; n < max; n++) {
+      const im = await shot(), s = sig(im);
+      if (last && (same(last, s) || flat(s))) break; // 더 내려가지 않음, 또는 시안 아래 빈 화면 = 끝
+      const f = path.join(outDir, `${String(n + 1).padStart(2, "0")}.jpg`); fs.writeFileSync(f, im.toJPEG(82)); files.push(f); last = s;
+      prog("download", `화면 ${files.length}장 찍는 중`, Math.min(0.95, 0.25 + n * 0.03));
+      win.webContents.sendInputEvent({ type: "mouseWheel", x: W / 2, y: H / 2, deltaX: 0, deltaY: -(H - 220), canScroll: true }); // 조금 겹치게 내려간다
+      await sleep(1300);
+    }
+    if (!files.length) return { error: "화면을 찍지 못했어요" };
+    log("dim", `  📑 화면 찍기 · ${files.length}장 · ${title}`);
+    return { files, title };
+  } catch (e) { return { error: `화면을 찍지 못했어요 (${S(e?.message || e, 80)})` }; }
+  finally { try { win.destroy(); } catch {} }
+}
