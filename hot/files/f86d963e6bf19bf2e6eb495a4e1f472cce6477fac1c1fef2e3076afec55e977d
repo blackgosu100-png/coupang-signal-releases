@@ -1,0 +1,75 @@
+// 🏔 큰 시장 찾기(대표님 PC 전용, 2026-12-09): ~/sellar-data/bigmarket-job.json 이 있으면 키워드를 하나씩 Wing에서 천천히 조회해
+// 검색 1페이지 상품(검색어와 다른 상품 뺌)의 28일 판매액을 ~/sellar-data/bigmarket-result.json 에 쌓는다.
+// Wing 속도 제한·하루 한도·정지는 kwsearch.js(exact.js gate)가 그대로 지킨다.
+// 🛡 보수적으로(2026-12-09 대표님: "쿠팡이 막을 수 있으니 굉장히 조심히"): 오류가 하나라도 나면 그날은 멈춤 · 한 시간 상한 ·
+//   20개마다 긴 휴식 · 하루(작업 1번) 총량 상한 · 간격은 들쭉날쭉. 숫자는 job 파일에서 바꿀 수 있다.
+// 멈추기: ~/sellar-data/bigmarket-stop 파일을 만들면 다음 키워드 전에 멈춤. 다시 시작: stop 파일을 지우면 남은 것부터 이어서.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { searchKeyword } from "./kwsearch.js";
+import { summarize } from "../shared/hyoja-core.js";
+
+const DIR = path.join(os.homedir(), "sellar-data");
+const JOB = path.join(DIR, "bigmarket-job.json"), OUT = path.join(DIR, "bigmarket-result.json"), STOP = path.join(DIR, "bigmarket-stop");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
+const save = (o) => { const t = `${OUT}.tmp`; fs.writeFileSync(t, JSON.stringify(o, null, 1)); fs.renameSync(t, OUT); };
+
+export function startBigMarket(getWc, log) {
+  let busy = false;
+  const tick = async () => {
+    if (busy || !fs.existsSync(JOB) || fs.existsSync(STOP)) return;
+    busy = true;
+    try { await run(getWc, log); } catch (e) { log("warn", `🏔 큰 시장 찾기 오류: ${e.message}`); } finally { busy = false; }
+  };
+  setTimeout(tick, 90_000); // 앱이 켜지고 Wing 화면이 뜰 시간
+  setInterval(tick, 60_000);
+}
+
+async function run(getWc, log) {
+  const job = readJson(JOB, null);
+  if (!job?.keywords?.length) return;
+  const out = readJson(OUT, null) || { started: Date.now(), done: {} };
+  const minGap = job.minGap || 45000, maxGap = job.maxGap || 90000, until = job.until ? Date.parse(job.until) : Infinity;
+  const perHour = job.perHour || 30, restEvery = job.restEvery || 20, restMin = job.restMin || 300000, restMax = job.restMax || 600000;
+  const dayKey = new Date().toLocaleDateString("sv-SE"), perDay = job.perDay || 250;
+  out.day = out.day?.key === dayKey ? out.day : { key: dayKey, n: 0 };
+  const recent = (out.recent || []).filter((t) => Date.now() - t < 3600e3);
+  const todo = job.keywords.filter((c) => !out.done[c.kw]);
+  if (!todo.length) return;
+  log("sys", `🏔 큰 시장 찾기 시작 · 남은 키워드 ${todo.length}개`);
+  for (const c of todo) {
+    if (fs.existsSync(STOP) || Date.now() > until) { out.paused = fs.existsSync(STOP) ? "stop 파일" : "정해 둔 시각"; break; }
+    if (out.day.n >= perDay) { out.paused = `오늘 ${perDay}개 다 함`; break; }
+    const [q0, q1] = job.quiet || [2, 7]; // 사람이 잘 안 쓰는 새벽(2시~7시)은 쉰다
+    const off = () => { const h = new Date().getHours(); return job.hours ? !job.hours.includes(h) : q0 <= h && h < q1; }; // job.hours = 돌려도 되는 시각 목록(대표님이 Wing을 직접 쓰는 낮은 피함)
+    while (off()) { if (fs.existsSync(STOP) || Date.now() > until) break; await sleep(300000); }
+    while (recent.filter((t) => Date.now() - t < 3600e3).length >= perHour) await sleep(60000); // 한 시간에 perHour개까지만
+    if (out.day.n && out.day.n % restEvery === 0 && out.restedAt !== out.day.n) { out.restedAt = out.day.n; save(out); await sleep(restMin + Math.random() * (restMax - restMin)); }
+    if (fs.existsSync(STOP) || Date.now() > until) { out.paused = fs.existsSync(STOP) ? "stop 파일" : "정해 둔 시각"; break; }
+    const wc = getWc();
+    if (!wc || wc.isDestroyed()) { out.lastError = "Wing 화면 없음"; break; }
+    const res = await searchKeyword(c.kw, 1, wc, log, false);
+    if (res.error) {
+      out.errors = (out.errors || 0) + 1; out.lastError = `${c.kw}: ${res.error}`; save(out);
+      log("warn", `🏔 ${c.kw}: ${res.error}`);
+      out.paused = "오류가 나서 멈춤"; break; // 어떤 오류든 그날은 여기까지(같은 키워드는 다음에 다시)
+    }
+    const raw = (res.items || []).filter((x) => x.ex?.sales != null).map((x) => ({ name: x.name, brand: x.brand || "", pid: x.pid, vid: x.vid, img: x.img, price: x.ex.price || x.price || 0, reviews: x.reviews, sales: x.ex.sales }));
+    const s = summarize(c.kw, raw, { top: 3 });
+    const dropped = new Set(s.drop.map((x) => `${x.pid}:${x.vid}`));
+    const keep = raw.filter((x) => x.price > 0 && !dropped.has(`${x.pid}:${x.vid}`)).sort((a, b) => b.sales * b.price - a.sales * a.price);
+    const rev = keep.reduce((t, x) => t + x.sales * x.price, 0), sales = keep.reduce((t, x) => t + x.sales, 0);
+    out.done[c.kw] = { ...c, rev, sales, n: keep.length, nAll: raw.length, top10Rev: s.rev, top1Sales: s.top1Sales, big500: s.big500, top1Share: s.top1Share, brandShare: s.brandShare, brandTop: s.brandTop, medical: s.medical,
+      gap: s.gap ? { name: s.gap.name, price: s.gap.price, sales: s.gap.sales, reviews: s.gap.reviews, pid: s.gap.pid, vid: s.gap.vid } : null,
+      top3: keep.slice(0, 3).map((x) => ({ name: x.name, price: x.price, sales: x.sales, reviews: x.reviews, pid: x.pid, vid: x.vid, img: x.img })),
+      at: Date.now(), cached: !!res.cached };
+    save(out);
+    log("go", `🏔 ${c.kw} · 28일 판매액 ${Math.round(rev / 1e6).toLocaleString("ko-KR")}백만원 · ${Object.keys(out.done).length}/${job.keywords.length}`);
+    if (!res.cached) { out.day.n++; recent.push(Date.now()); out.recent = recent.filter((t) => Date.now() - t < 3600e3); save(out); }
+    if (!res.cached) await sleep(minGap + Math.random() * (maxGap - minGap)); // 사람처럼 들쭉날쭉한 간격
+  }
+  if (job.keywords.every((c) => out.done[c.kw])) { out.finished = Date.now(); log("go", "🏔 큰 시장 찾기 끝"); }
+  save(out);
+}
