@@ -1,0 +1,92 @@
+// 움짤(GIF) 쓰기 — 바깥 프로그램 없이 순수 JS. 작업대 내보내기의 "사진 넘김" 섹션에 쓴다.
+//   encodeGif({ width, height, frames: [Buffer(BGRA)], delayMs }) → Buffer(GIF89a, 무한 반복)
+//   색은 모든 장에서 뽑은 256색 한 벌(중앙값 자르기) + 오차 확산(사진의 띠 무늬를 줄인다).
+
+function palette(frames, n) {
+  // 15비트(5·5·5) 칸으로 모아 센 뒤 중앙값 자르기
+  const hist = new Uint32Array(32768);
+  for (const f of frames) for (let i = 0; i < f.length; i += 4 * 3) hist[((f[i + 2] >> 3) << 10) | ((f[i + 1] >> 3) << 5) | (f[i] >> 3)]++;
+  const cols = []; for (let c = 0; c < 32768; c++) if (hist[c]) cols.push(c);
+  const ch = (c, k) => (k === 0 ? c >> 10 : k === 1 ? (c >> 5) & 31 : c & 31);
+  const mk = (list) => { let lo = [31, 31, 31], hi = [0, 0, 0], w = 0; for (const c of list) { w += hist[c]; for (let k = 0; k < 3; k++) { const v = ch(c, k); if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; } } return { list, lo, hi, w }; };
+  let boxes = [mk(cols)];
+  while (boxes.length < n) {
+    let bi = -1, best = 0;
+    boxes.forEach((b, i) => { if (b.list.length < 2) return; const r = Math.max(b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]); const s = (r + 1) * Math.sqrt(b.w); if (s > best) { best = s; bi = i; } });
+    if (bi < 0) break;
+    const b = boxes[bi], rg = [0, 1, 2].map((k) => b.hi[k] - b.lo[k]), k = rg.indexOf(Math.max(...rg));
+    b.list.sort((x, y) => ch(x, k) - ch(y, k));
+    let acc = 0, cutAt = 1; for (let i = 0; i < b.list.length; i++) { acc += hist[b.list[i]]; if (acc >= b.w / 2) { cutAt = Math.max(1, Math.min(b.list.length - 1, i + 1)); break; } }
+    boxes.splice(bi, 1, mk(b.list.slice(0, cutAt)), mk(b.list.slice(cutAt)));
+  }
+  const pal = new Uint8Array(256 * 3);
+  boxes.forEach((b, i) => { let r = 0, g = 0, bl = 0; for (const c of b.list) { const w = hist[c]; r += ch(c, 0) * w; g += ch(c, 1) * w; bl += ch(c, 2) * w; } const t = b.w || 1; pal[i * 3] = Math.round((r / t) * 8 + 4); pal[i * 3 + 1] = Math.round((g / t) * 8 + 4); pal[i * 3 + 2] = Math.round((bl / t) * 8 + 4); });
+  return { pal, count: boxes.length };
+}
+
+function indexFrame(f, w, h, pal, count, cache) {
+  const out = new Uint8Array(w * h), near = (r, g, b) => {
+    const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3); let v = cache[key]; if (v >= 0) return v;
+    let best = 0, bd = Infinity; for (let i = 0; i < count; i++) { const dr = pal[i * 3] - r, dg = pal[i * 3 + 1] - g, db = pal[i * 3 + 2] - b, d = dr * dr * 2 + dg * dg * 4 + db * db; if (d < bd) { bd = d; best = i; } }
+    cache[key] = best; return best;
+  };
+  let cur = new Float32Array((w + 2) * 3), nxt = new Float32Array((w + 2) * 3);
+  const cl = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4, e = (x + 1) * 3;
+      const r = cl(Math.round(f[o + 2] + cur[e])), g = cl(Math.round(f[o + 1] + cur[e + 1])), b = cl(Math.round(f[o] + cur[e + 2]));
+      const i = near(r, g, b); out[y * w + x] = i;
+      const er = (r - pal[i * 3]) * 0.75, eg = (g - pal[i * 3 + 1]) * 0.75, eb = (b - pal[i * 3 + 2]) * 0.75; // 오차는 4분의 3만 넘긴다(자글거림·파일 크기 줄임)
+      cur[e + 3] += er * 0.4375; cur[e + 4] += eg * 0.4375; cur[e + 5] += eb * 0.4375;
+      nxt[e - 3] += er * 0.1875; nxt[e - 2] += eg * 0.1875; nxt[e - 1] += eb * 0.1875;
+      nxt[e] += er * 0.3125; nxt[e + 1] += eg * 0.3125; nxt[e + 2] += eb * 0.3125;
+      nxt[e + 3] += er * 0.0625; nxt[e + 4] += eg * 0.0625; nxt[e + 5] += eb * 0.0625;
+    }
+    const t = cur; cur = nxt; nxt = t; nxt.fill(0);
+  }
+  return out;
+}
+
+function lzw(idx) {
+  const out = []; let blk = [], acc = 0, nacc = 0, nbits = 9, maxcode = 511, free = 258;
+  const flush = () => { if (blk.length) { out.push(blk.length, ...blk); blk = []; } };
+  const put = (b) => { blk.push(b); if (blk.length === 255) flush(); };
+  const emit = (code) => { acc |= code << nacc; nacc += nbits; while (nacc >= 8) { put(acc & 255); acc >>>= 8; nacc -= 8; } };
+  const dict = new Map();
+  emit(256);
+  let ent = idx[0];
+  for (let i = 1; i < idx.length; i++) {
+    const c = idx[i], key = (ent << 8) | c, hit = dict.get(key);
+    if (hit !== undefined) { ent = hit; continue; }
+    emit(ent);
+    if (free > maxcode && nbits < 12) { nbits++; maxcode = (1 << nbits) - 1; }
+    if (free < 4096) dict.set(key, free++);
+    else { emit(256); dict.clear(); free = 258; nbits = 9; maxcode = 511; }
+    ent = c;
+  }
+  emit(ent);
+  if (free > maxcode && nbits < 12) nbits++;
+  emit(257);
+  if (nacc > 0) put(acc & 255);
+  flush();
+  return Buffer.from(out);
+}
+
+export function encodeGif({ width, height, frames, delayMs = 1400 }) {
+  const w = width | 0, h = height | 0;
+  if (!(w > 0 && h > 0) || !Array.isArray(frames) || !frames.length) throw new Error("움짤로 만들 그림이 없습니다");
+  for (const f of frames) if (f.length < w * h * 4) throw new Error("그림 크기가 맞지 않습니다");
+  const { pal, count } = palette(frames, 256), cache = new Int16Array(32768).fill(-1);
+  const u16 = (v) => [v & 255, (v >> 8) & 255], parts = [];
+  parts.push(Buffer.from("GIF89a", "ascii"), Buffer.from([...u16(w), ...u16(h), 0xf7, 0, 0]), Buffer.from(pal));
+  parts.push(Buffer.from([0x21, 0xff, 0x0b, ...Buffer.from("NETSCAPE2.0", "ascii"), 3, 1, 0, 0, 0])); // 무한 반복
+  const cs = Math.max(2, Math.round(delayMs / 10));
+  for (const f of frames) {
+    parts.push(Buffer.from([0x21, 0xf9, 4, 0, ...u16(cs), 0, 0]));
+    parts.push(Buffer.from([0x2c, 0, 0, 0, 0, ...u16(w), ...u16(h), 0, 8]));
+    parts.push(lzw(indexFrame(f, w, h, pal, count, cache)), Buffer.from([0]));
+  }
+  parts.push(Buffer.from([0x3b]));
+  return Buffer.concat(parts);
+}
